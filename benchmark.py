@@ -123,6 +123,37 @@ def list_models(base):
     return models
 
 
+def pull_model(base, model):
+    """Download een model via de Ollama API als het nog niet aanwezig is."""
+    url = base.rstrip("/") + "/api/pull"
+    payload = {"name": model, "stream": True}
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=300) as resp:
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            status = obj.get("status")
+            if status:
+                completed = obj.get("completed")
+                total = obj.get("total")
+                if completed is not None and total:
+                    percent = int(completed * 100 / total)
+                    print("\r  download: %s (%d%%)" % (status, percent), end="", flush=True)
+                else:
+                    print("\r  download: %s" % status, end="", flush=True)
+    print()
+
+
 def server_version(base):
     try:
         return api(base, "/api/version", timeout=5).get("version")
@@ -1207,6 +1238,13 @@ def cmd_run(args):
     try:
         for model in models:
             print("\n=== %s ===" % model)
+            if model not in installed and backend == "ollama" and not getattr(args, "no_pull", False):
+                print("  Model ontbreekt, downloaden via Ollama...")
+                try:
+                    pull_model(base, model)
+                    installed = [m["name"] for m in list_models(base)]
+                except Exception as exc:
+                    print("  Download mislukt: %s" % exc)
             if model not in installed:
                 message = "Model '%s' staat niet op de %s-server. Beschikbaar: %s" % (
                     model, backend_name, ", ".join(installed) or "(geen)")
@@ -1650,6 +1688,7 @@ def build_parser():
                        help="time-out per aanvraag in seconden (standaard: %d)" % DEFAULT_TIMEOUT)
     p_run.add_argument("--out", help="pad voor het resultaatbestand (.json)")
     p_run.add_argument("--no-report", action="store_true", help="geen HTML-rapport maken")
+    p_run.add_argument("--no-pull", action="store_true", help="ontbrekende modellen niet automatisch downloaden")
     p_run.add_argument("--device-name", default=None, help="naam van dit toestel (standaard: hostnaam; env: BENCHMARK_DEVICE_NAME)")
     p_run.set_defaults(func=cmd_run)
 
