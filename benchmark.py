@@ -48,6 +48,32 @@ def normalize_url(value):
     return "%s://%s:%d" % (parts.scheme, host, port)
 
 
+def is_local_endpoint(base):
+    """Geeft True als de Ollama-server op dit toestel draait."""
+    host = (urllib.parse.urlsplit(base).hostname or "").lower()
+    if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
+        return True
+    own_names = {
+        socket.gethostname().lower(),
+        socket.gethostname().split(".")[0].lower(),
+        socket.getfqdn().lower(),
+    }
+    if host in own_names:
+        return True
+    try:
+        target = socket.gethostbyname(host)
+    except OSError:
+        return False
+    if target.startswith("127."):
+        return True
+    try:
+        local_ips = {info[4][0] for info in socket.getaddrinfo(socket.gethostname(), None)}
+        local_ips.add(socket.gethostbyname(socket.gethostname()))
+    except OSError:
+        local_ips = set()
+    return target in local_ips
+
+
 def api(base, path, payload=None, timeout=30):
     url = base.rstrip("/") + path
     headers = {"Content-Type": "application/json"}
@@ -202,6 +228,7 @@ def machine_info(base):
         "model_id": _run(["sysctl", "-n", "hw.model"]) if platform.system() == "Darwin" else None,
         "python": platform.python_version(),
         "ollama_url": base,
+        "ollama_local": is_local_endpoint(base),
         "ollama_version": server_version(base),
     }
     return info
@@ -315,11 +342,12 @@ def _summary_rows(datasets):
     for data in datasets:
         machine = data.get("machine") or {}
         for entry in data.get("entries", []):
-            key = (machine.get("hostname"), entry.get("model"))
+            hostname = machine.get("hostname") or entry.get("device")
+            key = (hostname, entry.get("model"))
             group = groups.get(key)
             if group is None:
                 group = {
-                    "machine": machine,
+                    "machine": dict(machine, hostname=hostname),
                     "model": entry.get("model"),
                     "total": 0,
                     "errors": 0,
@@ -419,8 +447,11 @@ details summary{cursor:pointer;color:#5b6474;font-size:13px}
         if row["auto_fail"]:
             auto_text += " &middot; %d fout" % row["auto_fail"]
         parts.append("<tr>")
-        parts.append("<td><b>%s</b><br><span class='host'>%s</span></td>" % (
-            _esc(machine.get("hostname") or "?"), _esc(machine_label(machine))))
+        device_cell = "<b>%s</b><br><span class='host'>%s</span>" % (
+            _esc(machine.get("hostname") or "?"), _esc(machine_label(machine)))
+        if machine.get("ollama_local") is False:
+            device_cell += "<br><span class='host'>via Ollama op %s</span>" % _esc(machine.get("ollama_url"))
+        parts.append("<td>%s</td>" % device_cell)
         parts.append("<td><b>%s</b></td>" % _esc(row["model"]))
         parts.append("<td class='num'>%s</td>" % _esc(tests_text))
         parts.append("<td class='num'>%s</td>" % auto_text)
@@ -453,8 +484,12 @@ details summary{cursor:pointer;color:#5b6474;font-size:13px}
         for machine, entry in items:
             parts.append("<div class='card'><div class='head'>")
             parts.append("<span class='model'>%s</span>" % _esc(entry.get("model")))
-            parts.append("<span class='host'>op %s (%s)</span>" % (
-                _esc(machine.get("hostname") or "?"), _esc(machine_label(machine))))
+            host_line = "op %s (%s)" % (
+                _esc(machine.get("hostname") or entry.get("device") or "?"),
+                _esc(machine_label(machine)))
+            if machine.get("ollama_local") is False:
+                host_line += " via Ollama op %s" % _esc(machine.get("ollama_url"))
+            parts.append("<span class='host'>%s</span>" % host_line)
             if entry.get("error"):
                 parts.append(_badge("fout", "fail"))
             else:
@@ -575,6 +610,7 @@ def cmd_run(args):
         raise SystemExit("Geen modellen opgegeven.")
 
     machine = machine_info(base)
+    remote_ollama = not machine.get("ollama_local", True)
     settings = {
         "tests_file": str(args.tests),
         "temperature": args.temperature,
@@ -587,6 +623,9 @@ def cmd_run(args):
     save_json(out_path, data)
     print("Toestel: %s (%s)" % (machine["hostname"], machine_label(machine)))
     print("Ollama:  %s (versie %s)" % (base, machine.get("ollama_version") or "?"))
+    if remote_ollama:
+        print("LET OP: Ollama draait op %s, niet op dit toestel." % base)
+        print("        De tijd en tokens/s komen van die server. De hardware-info is van dit toestel.")
     print("Tests:   %d uit %s" % (len(tests), args.tests))
     print("Model:   %d" % len(models))
     print("Bestand: %s" % out_path)
@@ -600,7 +639,8 @@ def cmd_run(args):
                 print("  OVERGESLAGEN: " + message)
                 for test in tests:
                     data["entries"].append({
-                        "model": model, "test_id": test["id"], "prompt": test["prompt"],
+                        "model": model, "device": machine["hostname"],
+                        "test_id": test["id"], "prompt": test["prompt"],
                         "answer": None, "auto": None, "metrics": None,
                         "manual": {"correctness": None, "completeness": None, "note": ""},
                         "error": message,
@@ -617,6 +657,7 @@ def cmd_run(args):
                     answer = raw.get("response") or ""
                     entry = {
                         "model": model,
+                        "device": machine["hostname"],
                         "test_id": test["id"],
                         "prompt": test["prompt"],
                         "answer": answer,
@@ -634,7 +675,8 @@ def cmd_run(args):
                         metrics["eval_tokens"]))
                 except RuntimeError as exc:
                     entry = {
-                        "model": model, "test_id": test["id"], "prompt": test["prompt"],
+                        "model": model, "device": machine["hostname"],
+                        "test_id": test["id"], "prompt": test["prompt"],
                         "answer": None, "auto": None, "metrics": None,
                         "manual": {"correctness": None, "completeness": None, "note": ""},
                         "error": str(exc),
