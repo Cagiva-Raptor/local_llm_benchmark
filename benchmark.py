@@ -857,7 +857,7 @@ details[open] summary{margin-bottom:10px}
     parts.append("<div class='card'>")
     parts.append("<p>Met een draaiende centrale server (\"serve\") kan het rapport een model testen. De server voert de benchmark uit en slaat het resultaat in de database op.</p>")
     parts.append("<label style='color:var(--muted);font-weight:700;margin-right:8px'>Server-URL:</label>")
-    parts.append("<input id='serverUrl' type='text' value='http://127.0.0.1:8765' style='width:40%;max-width:320px;padding:8px 10px;border-radius:10px;border:1px solid var(--border);background:var(--card2);color:var(--text);font:inherit;margin-right:8px'>")
+    parts.append("<input id='serverUrl' type='text' value='http://127.0.0.1:8799' style='width:40%;max-width:320px;padding:8px 10px;border-radius:10px;border:1px solid var(--border);background:var(--card2);color:var(--text);font:inherit;margin-right:8px'>")
     parts.append("<br><br>")
     parts.append("<input id='testModel' type='text' placeholder='bijv. qwen3-vl:4b-instruct' style='width:60%;max-width:420px;padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:var(--card2);color:var(--text);font:inherit'>")
     parts.append(" <button class='toggle' onclick='testModelViaApi()'>Test via API</button>")
@@ -1608,12 +1608,12 @@ def build_parser():
     parser.add_argument("--db", default=None,
                         help="pad naar de SQLite-database (standaard: results/benchmark.db)")
     parser.add_argument("--central-url", default=None,
-                        help="URL van de centrale database-server, bijv. http://mac-mini:8765")
+                        help="URL van de centrale database-server, bijv. http://mac-mini:8799")
     sub = parser.add_subparsers(dest="command")
 
     p_serve = sub.add_parser("serve", help="start een centrale database-server voor meerdere toestellen")
     p_serve.add_argument("--host", default="0.0.0.0", help="host om op te luisteren (standaard: 0.0.0.0)")
-    p_serve.add_argument("--port", type=int, default=8765, help="poort (standaard: 8765)")
+    p_serve.add_argument("--port", type=int, default=8799, help="poort (standaard: 8799)")
     p_serve.set_defaults(func=cmd_serve)
 
     p_list = sub.add_parser("list", help="laat de beschikbare modellen zien")
