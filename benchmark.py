@@ -31,20 +31,28 @@ DEFAULT_TESTS = "tests.json"
 DEFAULT_RESULTS_DIR = "results"
 DEFAULT_TIMEOUT = 600
 
+BACKENDS = ("ollama", "splash", "sushi")
+BACKEND_DEFAULT_PORT = {"ollama": 11434, "splash": 8000, "sushi": 12345}
+BACKEND_DEFAULT_URL = {
+    "ollama": "http://127.0.0.1:11434",
+    "splash": "http://127.0.0.1:8000",
+    "sushi": "http://127.0.0.1:12345",
+}
+
 
 # --------------------------------------------------------------------------
 # Ollama-API
 # --------------------------------------------------------------------------
 
-def normalize_url(value):
+def normalize_url(value, default_port=11434):
     if not value:
-        return "http://127.0.0.1:11434"
+        return "http://127.0.0.1:%d" % default_port
     value = value.strip()
     if "://" not in value:
         value = "http://" + value
     parts = urllib.parse.urlsplit(value)
     host = parts.hostname or "127.0.0.1"
-    port = parts.port or 11434
+    port = parts.port or default_port
     return "%s://%s:%d" % (parts.scheme, host, port)
 
 
@@ -165,6 +173,110 @@ def extract_metrics(data, wall):
 
 
 # --------------------------------------------------------------------------
+# OpenAI-compatibele backends (Splash, Sushi)
+# --------------------------------------------------------------------------
+
+def list_models_openai(base):
+    """Haal de modellen op van een OpenAI-compatibele server (/v1/models)."""
+    data = api(base, "/v1/models")
+    models = []
+    for item in data.get("data", []):
+        name = item.get("id") or item.get("name")
+        if name:
+            models.append(name)
+    return models
+
+
+def server_version_openai(base, backend):
+    """Probeer de versie van een Splash/Sushi-server op te halen."""
+    try:
+        if backend == "splash":
+            data = api(base, "/status", timeout=5)
+            return (data.get("version") or data.get("splash_version")
+                    or data.get("build") or data.get("server_version"))
+        if backend == "sushi":
+            data = api(base, "/health", timeout=5)
+            return (data.get("version") or data.get("status")
+                    or data.get("sushi_version") or data.get("build"))
+    except RuntimeError:
+        return None
+    return None
+
+
+def unload_model_openai(base, model):
+    """OpenAI-backends houden het model geladen; niets te doen."""
+    return
+
+
+def generate_openai(base, model, prompt, temperature, timeout):
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": False,
+        "temperature": temperature,
+    }
+    started = time.time()
+    data = api(base, "/v1/chat/completions", payload, timeout=timeout)
+    wall = time.time() - started
+    return data, wall
+
+
+def extract_answer_openai(data):
+    choices = data.get("choices") or []
+    if not choices:
+        return ""
+    message = choices[0].get("message") or {}
+    return message.get("content") or ""
+
+
+def extract_metrics_openai(data, wall):
+    timings = data.get("timings") or {}
+    usage = data.get("usage") or {}
+
+    prompt_tokens = timings.get("prompt_n")
+    if prompt_tokens is None:
+        prompt_tokens = usage.get("prompt_tokens")
+    eval_tokens = timings.get("predicted_n")
+    if eval_tokens is None:
+        eval_tokens = usage.get("completion_tokens")
+
+    prompt_ms = timings.get("prompt_ms")
+    predicted_ms = timings.get("predicted_ms")
+    tokenize_ms = timings.get("tokenize_ms")
+    cached = timings.get("cached_n")
+    if cached is None:
+        cached = timings.get("cache_n")
+
+    prompt_eval_s = (prompt_ms / 1000.0) if isinstance(prompt_ms, (int, float)) else None
+    eval_s = (predicted_ms / 1000.0) if isinstance(predicted_ms, (int, float)) else None
+    total_s = None
+    if isinstance(prompt_ms, (int, float)) or isinstance(predicted_ms, (int, float)):
+        total_s = ((prompt_ms or 0) + (predicted_ms or 0)) / 1000.0
+
+    metrics = {
+        "wall_s": round(wall, 3),
+        "total_s": round(total_s, 4) if total_s is not None else None,
+        "load_s": None,
+        "prompt_tokens": prompt_tokens,
+        "prompt_eval_s": round(prompt_eval_s, 4) if prompt_eval_s is not None else None,
+        "eval_tokens": eval_tokens,
+        "eval_s": round(eval_s, 4) if eval_s is not None else None,
+        "prompt_rate": None,
+        "eval_rate": None,
+        "cached_tokens": cached,
+        "tokenize_ms": tokenize_ms,
+    }
+    if metrics["prompt_eval_s"] and metrics["prompt_tokens"] is not None:
+        uncached = metrics["prompt_tokens"] - (metrics["cached_tokens"] or 0)
+        denom = uncached if uncached > 0 else metrics["prompt_tokens"]
+        if denom and metrics["prompt_eval_s"]:
+            metrics["prompt_rate"] = round(denom / metrics["prompt_eval_s"], 2)
+    if metrics["eval_s"] and metrics["eval_tokens"] is not None:
+        metrics["eval_rate"] = round(metrics["eval_tokens"] / metrics["eval_s"], 2)
+    return metrics
+
+
+# --------------------------------------------------------------------------
 # Hardware-informatie
 # --------------------------------------------------------------------------
 
@@ -216,7 +328,7 @@ def _cpu_name():
     return platform.processor() or platform.machine() or "onbekend"
 
 
-def machine_info(base):
+def machine_info(base, backend="ollama"):
     info = {
         "hostname": socket.gethostname(),
         "system": platform.system(),
@@ -227,10 +339,16 @@ def machine_info(base):
         "ram_gb": _total_ram_gb(),
         "model_id": _run(["sysctl", "-n", "hw.model"]) if platform.system() == "Darwin" else None,
         "python": platform.python_version(),
-        "ollama_url": base,
-        "ollama_local": is_local_endpoint(base),
-        "ollama_version": server_version(base),
+        "backend": backend,
+        "backend_url": base,
+        "backend_local": is_local_endpoint(base),
+        "backend_version": None,
+        "ollama_url": base if backend == "ollama" else None,
+        "ollama_local": is_local_endpoint(base) if backend == "ollama" else None,
+        "ollama_version": server_version(base) if backend == "ollama" else None,
     }
+    if backend in ("splash", "sushi"):
+        info["backend_version"] = server_version_openai(base, backend)
     return info
 
 
@@ -449,7 +567,11 @@ details summary{cursor:pointer;color:#5b6474;font-size:13px}
         parts.append("<tr>")
         device_cell = "<b>%s</b><br><span class='host'>%s</span>" % (
             _esc(machine.get("hostname") or "?"), _esc(machine_label(machine)))
-        if machine.get("ollama_local") is False:
+        backend = machine.get("backend")
+        if backend and backend != "ollama":
+            device_cell += "<br><span class='host'>via %s op %s</span>" % (
+                _esc(backend.capitalize()), _esc(machine.get("backend_url")))
+        elif machine.get("ollama_local") is False:
             device_cell += "<br><span class='host'>via Ollama op %s</span>" % _esc(machine.get("ollama_url"))
         parts.append("<td>%s</td>" % device_cell)
         parts.append("<td><b>%s</b></td>" % _esc(row["model"]))
@@ -487,7 +609,11 @@ details summary{cursor:pointer;color:#5b6474;font-size:13px}
             host_line = "op %s (%s)" % (
                 _esc(machine.get("hostname") or entry.get("device") or "?"),
                 _esc(machine_label(machine)))
-            if machine.get("ollama_local") is False:
+            backend = machine.get("backend") or entry.get("backend")
+            if backend and backend != "ollama":
+                host_line += " via %s op %s" % (
+                    _esc(str(backend).capitalize()), _esc(machine.get("backend_url")))
+            elif machine.get("ollama_local") is False:
                 host_line += " via Ollama op %s" % _esc(machine.get("ollama_url"))
             parts.append("<span class='host'>%s</span>" % host_line)
             if entry.get("error"):
@@ -576,27 +702,50 @@ def _plain(value, digits):
 # --------------------------------------------------------------------------
 
 def cmd_list(args):
-    base = normalize_url(args.ollama)
-    try:
-        models = list_models(base)
-    except RuntimeError as exc:
-        raise SystemExit(str(exc))
-    if not models:
-        print("Geen modellen gevonden op %s." % base)
-        return
-    print("%-55s %8s  %s" % ("MODEL", "GB", "AANGEPAST"))
-    for model in models:
-        print("%-55s %8.2f  %s" % (model["name"], model["size_gb"], model["modified"]))
+    backend = getattr(args, "backend", "ollama") or "ollama"
+    if backend == "ollama":
+        base = normalize_url(args.ollama)
+        try:
+            models = list_models(base)
+        except RuntimeError as exc:
+            raise SystemExit(str(exc))
+        if not models:
+            print("Geen modellen gevonden op %s." % base)
+            return
+        print("%-55s %8s  %s" % ("MODEL", "GB", "AANGEPAST"))
+        for model in models:
+            print("%-55s %8.2f  %s" % (model["name"], model["size_gb"], model["modified"]))
+    else:
+        base = normalize_url(getattr(args, "base_url", None),
+                             default_port=BACKEND_DEFAULT_PORT[backend])
+        try:
+            models = list_models_openai(base)
+        except RuntimeError as exc:
+            raise SystemExit(str(exc))
+        if not models:
+            print("Geen modellen gevonden op %s." % base)
+            return
+        print("%-55s" % "MODEL")
+        for name in models:
+            print("%-55s" % name)
 
 
 def cmd_run(args):
-    base = normalize_url(args.ollama)
+    backend = getattr(args, "backend", "ollama") or "ollama"
+    if backend == "ollama":
+        base = normalize_url(args.ollama)
+    else:
+        base = normalize_url(getattr(args, "base_url", None),
+                             default_port=BACKEND_DEFAULT_PORT[backend])
     try:
         tests = load_tests(args.tests)
     except FileNotFoundError:
         raise SystemExit("Testbestand '%s' niet gevonden." % args.tests)
     try:
-        installed = [m["name"] for m in list_models(base)]
+        if backend == "ollama":
+            installed = [m["name"] for m in list_models(base)]
+        else:
+            installed = list_models_openai(base)
     except RuntimeError as exc:
         raise SystemExit(str(exc))
 
@@ -609,12 +758,13 @@ def cmd_run(args):
     if not models:
         raise SystemExit("Geen modellen opgegeven.")
 
-    machine = machine_info(base)
-    remote_ollama = not machine.get("ollama_local", True)
+    machine = machine_info(base, backend=backend)
+    remote = not machine.get("backend_local", True)
     settings = {
         "tests_file": str(args.tests),
         "temperature": args.temperature,
         "timeout_s": args.timeout,
+        "backend": backend,
     }
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     out_path = Path(args.out) if args.out else Path(DEFAULT_RESULTS_DIR) / (
@@ -622,9 +772,10 @@ def cmd_run(args):
     data = new_result_file(machine, settings)
     save_json(out_path, data)
     print("Toestel: %s (%s)" % (machine["hostname"], machine_label(machine)))
-    print("Ollama:  %s (versie %s)" % (base, machine.get("ollama_version") or "?"))
-    if remote_ollama:
-        print("LET OP: Ollama draait op %s, niet op dit toestel." % base)
+    backend_name = backend.capitalize()
+    print("%s:   %s (versie %s)" % (backend_name, base, machine.get("backend_version") or "?"))
+    if remote:
+        print("LET OP: %s draait op %s, niet op dit toestel." % (backend_name, base))
         print("        De tijd en tokens/s komen van die server. De hardware-info is van dit toestel.")
     print("Tests:   %d uit %s" % (len(tests), args.tests))
     print("Model:   %d" % len(models))
@@ -634,12 +785,13 @@ def cmd_run(args):
         for model in models:
             print("\n=== %s ===" % model)
             if model not in installed:
-                message = "Model '%s' staat niet op de Ollama-server. Beschikbaar: %s" % (
-                    model, ", ".join(installed) or "(geen)")
+                message = "Model '%s' staat niet op de %s-server. Beschikbaar: %s" % (
+                    model, backend_name, ", ".join(installed) or "(geen)")
                 print("  OVERGESLAGEN: " + message)
                 for test in tests:
                     data["entries"].append({
                         "model": model, "device": machine["hostname"],
+                        "backend": backend,
                         "test_id": test["id"], "prompt": test["prompt"],
                         "answer": None, "auto": None, "metrics": None,
                         "manual": {"correctness": None, "completeness": None, "note": ""},
@@ -648,26 +800,38 @@ def cmd_run(args):
                 save_json(out_path, data)
                 continue
 
-            unload_model(base, model)
+            if backend == "ollama":
+                unload_model(base, model)
+            else:
+                unload_model_openai(base, model)
             for test in tests:
                 sys.stdout.write("  %-14s ... " % test["id"])
                 sys.stdout.flush()
                 try:
-                    raw, wall = generate(base, model, test["prompt"], args.temperature, args.timeout)
-                    answer = raw.get("response") or ""
+                    if backend == "ollama":
+                        raw, wall = generate(base, model, test["prompt"], args.temperature, args.timeout)
+                        answer = raw.get("response") or ""
+                        entry_metrics = extract_metrics(raw, wall)
+                        thinking = raw.get("thinking")
+                    else:
+                        raw, wall = generate_openai(base, model, test["prompt"], args.temperature, args.timeout)
+                        answer = extract_answer_openai(raw)
+                        entry_metrics = extract_metrics_openai(raw, wall)
+                        thinking = None
                     entry = {
                         "model": model,
                         "device": machine["hostname"],
+                        "backend": backend,
                         "test_id": test["id"],
                         "prompt": test["prompt"],
                         "answer": answer,
                         "auto": run_checks(answer, test.get("checks"), test.get("forbidden")),
-                        "metrics": extract_metrics(raw, wall),
+                        "metrics": entry_metrics,
                         "manual": {"correctness": None, "completeness": None, "note": ""},
                         "error": None,
                     }
-                    if raw.get("thinking"):
-                        entry["thinking"] = raw.get("thinking")
+                    if thinking:
+                        entry["thinking"] = thinking
                     metrics = entry["metrics"]
                     print("%s  %s s, %.1f tok/s, %s tok" % (
                         {True: "OK", False: "FAIL", None: "--"}[entry["auto"]["passed"]],
@@ -676,6 +840,7 @@ def cmd_run(args):
                 except RuntimeError as exc:
                     entry = {
                         "model": model, "device": machine["hostname"],
+                        "backend": backend,
                         "test_id": test["id"], "prompt": test["prompt"],
                         "answer": None, "auto": None, "metrics": None,
                         "manual": {"correctness": None, "completeness": None, "note": ""},
@@ -684,7 +849,10 @@ def cmd_run(args):
                     print("FOUT: %s" % exc)
                 data["entries"].append(entry)
                 save_json(out_path, data)
-            unload_model(base, model)
+            if backend == "ollama":
+                unload_model(base, model)
+            else:
+                unload_model_openai(base, model)
     except KeyboardInterrupt:
         print("\nGestopt. Tot nu toe behaalde resultaten zijn bewaard.")
         save_json(out_path, data)
@@ -785,6 +953,11 @@ def build_parser():
     parser.add_argument("--ollama", default=os.environ.get("OLLAMA_HOST"),
                         help="Ollama-adres, bijvoorbeeld http://192.168.1.20:11434 "
                              "(standaard: OLLAMA_HOST of http://127.0.0.1:11434)")
+    parser.add_argument("--backend", choices=BACKENDS, default="ollama",
+                        help="backend om te testen: ollama (standaard), splash of sushi")
+    parser.add_argument("--base-url", default=None,
+                        help="basis-URL van de backend (splash: http://127.0.0.1:8000, "
+                             "sushi: http://127.0.0.1:12345)")
     sub = parser.add_subparsers(dest="command")
 
     p_list = sub.add_parser("list", help="laat de beschikbare modellen zien")
