@@ -142,6 +142,8 @@ def pull_model(base, model):
                 obj = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if obj.get("error"):
+                raise RuntimeError(str(obj["error"]))
             status = obj.get("status")
             if status:
                 completed = obj.get("completed")
