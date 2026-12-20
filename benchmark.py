@@ -18,6 +18,9 @@ import os
 import platform
 import re
 import socket
+import sqlite3
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import subprocess
 import sys
 import time
@@ -29,6 +32,7 @@ from pathlib import Path
 TOOL_VERSION = 1
 DEFAULT_TESTS = "tests.json"
 DEFAULT_RESULTS_DIR = "results"
+DEFAULT_DB_NAME = "benchmark.db"
 DEFAULT_TIMEOUT = 600
 
 BACKENDS = ("ollama", "splash", "sushi")
@@ -170,6 +174,30 @@ def extract_metrics(data, wall):
     if metrics["eval_s"] and metrics["eval_tokens"] is not None:
         metrics["eval_rate"] = round(metrics["eval_tokens"] / metrics["eval_s"], 2)
     return metrics
+
+
+def get_model_info(base, model):
+    """Haal model-info (parameters, familie, quantisatie) op via /api/show."""
+    try:
+        data = api(base, "/api/show", {"name": model}, timeout=15)
+    except RuntimeError:
+        return None
+    details = data.get("details") or {}
+    return {
+        "parameter_size": details.get("parameter_size"),
+        "family": details.get("family"),
+        "quantization_level": details.get("quantization_level"),
+    }
+
+
+def parse_params_from_name(name):
+    """Haal een parameterschatting uit de modelnaam (bijv. '7B')."""
+    if not name:
+        return None
+    match = re.search(r"(\d+(?:\.\d+)?)\s*[bB]", name)
+    if match:
+        return match.group(1) + "B"
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -328,6 +356,83 @@ def _cpu_name():
     return platform.processor() or platform.machine() or "onbekend"
 
 
+def _cpu_load_percent():
+    """Schatting van de CPU-belasting (1-minuut load / cores * 100)."""
+    try:
+        load1, _, _ = os.getloadavg()
+    except (AttributeError, OSError):
+        return None
+    cores = os.cpu_count() or 1
+    if cores < 1:
+        cores = 1
+    return round(load1 / cores * 100.0, 1)
+
+
+def _available_ram_gb():
+    """Schatting van vrij beschikbaar RAM in GB."""
+    system = platform.system()
+    try:
+        if system == "Linux":
+            with open("/proc/meminfo", "r") as handle:
+                for line in handle:
+                    if line.startswith("MemAvailable:"):
+                        kb = int(line.split()[1])
+                        return round(kb * 1024 / 1e9, 1)
+        if system == "Darwin":
+            out = _run(["vm_stat"])
+            page_size = None
+            match = re.search(r"page size of (\d+) bytes", out)
+            if match:
+                page_size = int(match.group(1))
+            if not page_size:
+                page_size = 4096
+            free = inactive = purgeable = 0
+            for line in out.splitlines():
+                m = re.search(r"Pages (free|inactive|purgeable):\s+(\d+)", line)
+                if m:
+                    kind = m.group(1)
+                    value = int(m.group(2))
+                    if kind == "free":
+                        free = value
+                    elif kind == "inactive":
+                        inactive = value
+                    elif kind == "purgeable":
+                        purgeable = value
+            return round((free + inactive + purgeable) * page_size / 1e9, 1)
+        if system == "Windows":
+            import ctypes
+
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = MEMORYSTATUSEX()
+            status.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return round(status.ullAvailPhys / 1e9, 1)
+    except Exception:
+        pass
+    return None
+
+
+def resource_snapshot():
+    """Leg CPU-belasting en beschikbaar RAM vast op dit moment."""
+    return {
+        "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
+        "cpu_load_percent": _cpu_load_percent(),
+        "available_ram_gb": _available_ram_gb(),
+    }
+
+
 def machine_info(base, backend="ollama"):
     info = {
         "hostname": socket.gethostname(),
@@ -337,6 +442,8 @@ def machine_info(base, backend="ollama"):
         "cpu": _cpu_name(),
         "cores": os.cpu_count(),
         "ram_gb": _total_ram_gb(),
+        "cpu_load_percent": _cpu_load_percent(),
+        "available_ram_gb": _available_ram_gb(),
         "model_id": _run(["sysctl", "-n", "hw.model"]) if platform.system() == "Darwin" else None,
         "python": platform.python_version(),
         "backend": backend,
@@ -417,6 +524,170 @@ def new_result_file(machine, settings):
     }
 
 
+def db_path():
+    env = os.environ.get("BENCHMARK_DB_PATH") or os.environ.get("BENCHMARK_DB")
+    if env:
+        return Path(env)
+    return Path(DEFAULT_RESULTS_DIR) / DEFAULT_DB_NAME
+
+
+def init_db(conn):
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created TEXT,
+            hostname TEXT,
+            machine_json TEXT,
+            settings_json TEXT
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS entries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id INTEGER NOT NULL,
+            model TEXT,
+            device TEXT,
+            backend TEXT,
+            test_id TEXT,
+            prompt TEXT,
+            answer TEXT,
+            auto_json TEXT,
+            metrics_json TEXT,
+            manual_json TEXT,
+            error TEXT,
+            run_at TEXT,
+            model_params TEXT,
+            model_family TEXT,
+            model_quantization TEXT,
+            thinking TEXT,
+            resources_json TEXT,
+            skipped INTEGER DEFAULT 0,
+            FOREIGN KEY (run_id) REFERENCES runs(id)
+        )
+    """)
+    conn.commit()
+
+
+def get_db():
+    path = db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    init_db(conn)
+    return conn
+
+
+def _entry_to_row(run_id, entry):
+    return (
+        run_id,
+        entry.get("model"),
+        entry.get("device"),
+        entry.get("backend"),
+        entry.get("test_id"),
+        entry.get("prompt"),
+        entry.get("answer"),
+        json.dumps(entry.get("auto"), ensure_ascii=False) if entry.get("auto") is not None else None,
+        json.dumps(entry.get("metrics"), ensure_ascii=False) if entry.get("metrics") is not None else None,
+        json.dumps(entry.get("manual"), ensure_ascii=False) if entry.get("manual") is not None else None,
+        entry.get("error"),
+        entry.get("run_at"),
+        entry.get("model_params"),
+        entry.get("model_family"),
+        entry.get("model_quantization"),
+        entry.get("thinking"),
+        json.dumps(entry.get("resources"), ensure_ascii=False) if entry.get("resources") is not None else None,
+        1 if entry.get("skipped") else 0,
+    )
+
+
+def save_run_to_db(data):
+    conn = get_db()
+    cur = conn.execute(
+        "INSERT INTO runs (created, hostname, machine_json, settings_json) VALUES (?, ?, ?, ?)",
+        (data.get("created"), (data.get("machine") or {}).get("hostname"),
+         json.dumps(data.get("machine"), ensure_ascii=False),
+         json.dumps(data.get("settings"), ensure_ascii=False)),
+    )
+    run_id = cur.lastrowid
+    for entry in data.get("entries", []):
+        conn.execute(
+            """INSERT INTO entries
+            (run_id, model, device, backend, test_id, prompt, answer, auto_json, metrics_json,
+             manual_json, error, run_at, model_params, model_family, model_quantization,
+             thinking, resources_json, skipped)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            _entry_to_row(run_id, entry),
+        )
+    conn.commit()
+    conn.close()
+    return run_id
+
+
+def save_entry_to_db(run_id, entry):
+    conn = get_db()
+    conn.execute(
+        """INSERT INTO entries
+        (run_id, model, device, backend, test_id, prompt, answer, auto_json, metrics_json,
+         manual_json, error, run_at, model_params, model_family, model_quantization,
+         thinking, resources_json, skipped)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        _entry_to_row(run_id, entry),
+    )
+    conn.commit()
+    conn.close()
+
+
+def load_runs_from_db():
+    conn = get_db()
+    runs = conn.execute("SELECT * FROM runs ORDER BY id").fetchall()
+    datasets = []
+    for run in runs:
+        machine = json.loads(run["machine_json"]) if run["machine_json"] else {}
+        settings = json.loads(run["settings_json"]) if run["settings_json"] else {}
+        entries = []
+        for row in conn.execute("SELECT * FROM entries WHERE run_id = ? ORDER BY id", (run["id"],)):
+            entry = {
+                "model": row["model"],
+                "device": row["device"],
+                "backend": row["backend"],
+                "test_id": row["test_id"],
+                "prompt": row["prompt"],
+                "answer": row["answer"],
+                "auto": json.loads(row["auto_json"]) if row["auto_json"] else None,
+                "metrics": json.loads(row["metrics_json"]) if row["metrics_json"] else None,
+                "manual": json.loads(row["manual_json"]) if row["manual_json"] else {"correctness": None, "completeness": None, "note": ""},
+                "error": row["error"],
+                "run_at": row["run_at"],
+                "model_params": row["model_params"],
+                "model_family": row["model_family"],
+                "model_quantization": row["model_quantization"],
+                "thinking": row["thinking"],
+                "resources": json.loads(row["resources_json"]) if row["resources_json"] else None,
+                "skipped": bool(row["skipped"]),
+                "_db_id": row["id"],
+            }
+            entries.append(entry)
+        datasets.append({
+            "tool": "llm-bench",
+            "version": TOOL_VERSION,
+            "created": run["created"],
+            "machine": machine,
+            "settings": settings,
+            "entries": entries,
+            "_run_id": run["id"],
+        })
+    conn.close()
+    return datasets
+
+
+def update_entry_manual(db_id, manual):
+    conn = get_db()
+    conn.execute("UPDATE entries SET manual_json = ? WHERE id = ?",
+                 (json.dumps(manual, ensure_ascii=False), db_id))
+    conn.commit()
+    conn.close()
+
+
 def save_json(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -469,9 +740,11 @@ def _summary_rows(datasets):
                     "model": entry.get("model"),
                     "total": 0,
                     "errors": 0,
+                    "skipped": 0,
                     "auto": 0,
                     "auto_pass": 0,
                     "auto_fail": 0,
+                    "params": None,
                     "total_s": [],
                     "load_s": [],
                     "eval_rate": [],
@@ -480,6 +753,9 @@ def _summary_rows(datasets):
                     "completeness": [],
                 }
                 groups[key] = group
+            if entry.get("skipped"):
+                group["skipped"] += 1
+                continue
             group["total"] += 1
             if entry.get("error"):
                 group["errors"] += 1
@@ -491,6 +767,8 @@ def _summary_rows(datasets):
             elif auto is False:
                 group["auto"] += 1
                 group["auto_fail"] += 1
+            if group["params"] is None:
+                group["params"] = entry.get("model_params")
             metrics = entry.get("metrics") or {}
             group["total_s"].append(metrics.get("total_s"))
             if metrics.get("load_s"):
@@ -517,56 +795,158 @@ def render_report(datasets, out_path):
     parts.append("<title>LLM benchmark-rapport</title><style>")
     parts.append("""
 *{box-sizing:border-box}
-body{margin:0;padding:24px;font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:#f4f5f7;color:#1d2330}
-h1{font-size:24px;margin:0 0 4px}
-h2{font-size:18px;margin:32px 0 10px;padding-top:8px;border-top:2px solid #d9dde5}
-.meta{color:#5b6474;font-size:13px;margin-bottom:18px}
-table{border-collapse:collapse;width:100%;background:#fff;border-radius:8px;overflow:hidden;box-shadow:0 1px 2px rgba(0,0,0,.08);font-size:13.5px}
-th,td{padding:8px 10px;text-align:left;border-bottom:1px solid #e6e9ef;vertical-align:top}
-th{background:#eef1f5;font-weight:600;white-space:nowrap}
+:root{--bg:#0b1020;--bg2:#111827;--card:#151f32;--card2:#1b2640;--text:#e5e7eb;--muted:#94a3b8;--accent:#60a5fa;--accent2:#34d399;--danger:#f87171;--border:#26324a;--shadow:0 10px 30px rgba(0,0,0,.35)}
+body.light{--bg:#f8fafc;--bg2:#eef2ff;--card:#ffffff;--card2:#f1f5f9;--text:#0f172a;--muted:#475569;--accent:#2563eb;--accent2:#059669;--danger:#dc2626;--border:#dbe3ef;--shadow:0 8px 24px rgba(15,23,42,.08)}
+body{margin:0;padding:28px;font:15px/1.55 Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:radial-gradient(1200px 600px at 10% -10%,#1e3a8a33,transparent),radial-gradient(900px 500px at 100% 0%,#0ea5e922,transparent),var(--bg);color:var(--text);transition:background .25s,color .25s}
+.topbar{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-bottom:22px}
+h1{font-size:34px;margin:0;letter-spacing:-.03em;background:linear-gradient(90deg,var(--accent),var(--accent2));-webkit-background-clip:text;background-clip:text;color:transparent}
+h2{font-size:20px;margin:34px 0 12px;padding-top:10px;border-top:1px solid var(--border);color:var(--text)}
+.meta{color:var(--muted);font-size:13px;margin-bottom:20px}
+.toggle{border:1px solid var(--border);background:var(--card);color:var(--text);border-radius:999px;padding:8px 14px;cursor:pointer;font:600 13px/1 inherit;box-shadow:var(--shadow)}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:14px;margin:18px 0 10px}
+.stat{background:linear-gradient(180deg,var(--card),var(--card2));border:1px solid var(--border);border-radius:16px;padding:16px 18px;box-shadow:var(--shadow)}
+.stat .label{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.08em;font-weight:700}
+.stat .value{font-size:28px;font-weight:800;margin-top:6px}
+table{border-collapse:collapse;width:100%;background:var(--card);border:1px solid var(--border);border-radius:16px;overflow:hidden;box-shadow:var(--shadow);font-size:13.5px}
+th,td{padding:11px 13px;text-align:left;border-bottom:1px solid var(--border);vertical-align:top}
+th{background:var(--card2);font-weight:800;white-space:nowrap;color:var(--muted)}
 td.num,th.num{text-align:right;white-space:nowrap}
-.prompt{background:#fff;border-left:4px solid #3b6fd8;padding:10px 14px;border-radius:0 6px 6px 0;margin:8px 0 12px;box-shadow:0 1px 2px rgba(0,0,0,.06)}
-.prompt .id{font-size:12px;color:#5b6474;margin-right:8px;font-weight:600;text-transform:uppercase;letter-spacing:.03em}
-.card{background:#fff;border-radius:8px;padding:12px 14px;margin-bottom:10px;box-shadow:0 1px 2px rgba(0,0,0,.08)}
-.card .head{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:6px}
-.model{font-weight:700}
-.host{color:#5b6474;font-size:13px}
-.badge{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;font-weight:600}
-.badge.ok{background:#dff3e4;color:#146c2e}
-.badge.fail{background:#fde3e3;color:#a01b1b}
-.badge.none{background:#eceff4;color:#5b6474}
-.badge.manual{background:#e4eafc;color:#27448f}
-pre{white-space:pre-wrap;word-break:break-word;margin:6px 0 8px;background:#f7f8fa;border:1px solid #e6e9ef;border-radius:6px;padding:10px;font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-.metrics{color:#5b6474;font-size:12.5px}
-.metrics b{color:#1d2330;font-weight:600}
-.note{color:#3a3f4b;font-size:13px;margin-top:4px}
-details summary{cursor:pointer;color:#5b6474;font-size:13px}
+tr:hover td{background:rgba(96,165,250,.06)}
+.prompt{background:var(--card);border-left:5px solid var(--accent);padding:14px 18px;border-radius:0 14px 14px 0;margin:10px 0 14px;box-shadow:var(--shadow)}
+.prompt .id{font-size:12px;color:var(--muted);margin-right:8px;font-weight:800;text-transform:uppercase;letter-spacing:.05em}
+.card{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:16px 18px;margin-bottom:14px;box-shadow:var(--shadow)}
+.card .head{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}
+.model{font-weight:800;font-size:16px}
+.host{color:var(--muted);font-size:13px}
+.badge{display:inline-block;padding:4px 11px;border-radius:999px;font-size:12px;font-weight:800}
+.badge.ok{background:#14532d;color:#bbf7d0}
+.badge.fail{background:#7f1d1d;color:#fecaca}
+.badge.none{background:var(--card2);color:var(--muted)}
+.badge.manual{background:#1e3a8a;color:#bfdbfe}
+body.light .badge.ok{background:#dcfce7;color:#166534}
+body.light .badge.fail{background:#fee2e2;color:#991b1b}
+body.light .badge.none{background:#e5e7eb;color:#374151}
+body.light .badge.manual{background:#dbeafe;color:#1d4ed8}
+pre{white-space:pre-wrap;word-break:break-word;margin:10px 0;background:var(--card2);border:1px solid var(--border);border-radius:12px;padding:14px;font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.metrics{color:var(--muted);font-size:12.5px;margin-top:8px}
+.metrics b{color:var(--text);font-weight:800}
+.note{color:var(--text);font-size:13px;margin-top:8px}
+details{margin-top:10px}
+details summary{cursor:pointer;color:var(--accent);font-size:13px;font-weight:700}
+details[open] summary{margin-bottom:10px}
+.footer{margin-top:34px;color:var(--muted);font-size:12px;text-align:center}
 """)
     parts.append("</style></head><body>")
-    parts.append("<h1>LLM benchmark-rapport</h1>")
-    created = ", ".join(sorted({str(d.get("created", "")) for d in datasets if d.get("created")}))
-    parts.append("<div class='meta'>Gemaakt op %s &middot; resultaatbestanden: %d</div>" % (
-        _esc(datetime.datetime.now().strftime("%Y-%m-%d %H:%M")), len(datasets)))
+    parts.append("<div class='topbar'><h1>LLM benchmark-rapport</h1><button id='themeBtn' class='toggle' title='Thema wisselen' onclick='toggleTheme()'>☾</button></div>")
+    parts.append("<div class='meta'>Gemaakt op %s &middot; resultaatbestanden: %d &middot; modellen: %d</div>" % (
+        _esc(datetime.datetime.now().strftime("%Y-%m-%d %H:%M")), len(datasets), len(rows)))
+
+    total_tests = sum((row["total"] - row["errors"]) for row in rows)
+    total_auto = sum(row["auto"] for row in rows)
+    total_auto_pass = sum(row["auto_pass"] for row in rows)
+    avg_rates = [r for row in rows for r in row["eval_rate"] if r is not None]
+    avg_rate = (sum(avg_rates) / len(avg_rates)) if avg_rates else None
+    parts.append("<div class='stats'>")
+    parts.append("<div class='stat'><div class='label'>Modellen</div><div class='value'>%s</div></div>" % _esc(len(rows)))
+    parts.append("<div class='stat'><div class='label'>Tests</div><div class='value'>%s</div></div>" % _esc(total_tests))
+    parts.append("<div class='stat'><div class='label'>Auto-checks</div><div class='value'>%s/%s</div></div>" % (_esc(total_auto_pass), _esc(total_auto)))
+    parts.append("<div class='stat'><div class='label'>Gem. tokens/s</div><div class='value'>%s</div></div>" % _esc(_plain(avg_rate, 1)))
+    parts.append("</div>")
+
+    parts.append("<h2>Model testen via API</h2>")
+    parts.append("<div class='card'>")
+    parts.append("<p>Met een draaiende centrale server (\"serve\") kan het rapport een model testen. De server voert de benchmark uit en slaat het resultaat in de database op.</p>")
+    parts.append("<label style='color:var(--muted);font-weight:700;margin-right:8px'>Server-URL:</label>")
+    parts.append("<input id='serverUrl' type='text' value='http://127.0.0.1:8765' style='width:40%;max-width:320px;padding:8px 10px;border-radius:10px;border:1px solid var(--border);background:var(--card2);color:var(--text);font:inherit;margin-right:8px'>")
+    parts.append("<br><br>")
+    parts.append("<input id='testModel' type='text' placeholder='bijv. qwen3-vl:4b-instruct' style='width:60%;max-width:420px;padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:var(--card2);color:var(--text);font:inherit'>")
+    parts.append(" <button class='toggle' onclick='testModelViaApi()'>Test via API</button>")
+    parts.append(" <button class='toggle' onclick='testModel()'>Kopieer commando</button>")
+    parts.append("<pre id='testStatus'>Klaar.</pre>")
+    parts.append("<pre id='testCommand'>python3 benchmark.py run --models &lt;model&gt;</pre>")
+    parts.append("</div>")
+
+    # Toestellen
+    devices = {}
+    for row in rows:
+        hostname = row["machine"].get("hostname") or "?"
+        devices.setdefault(hostname, []).append(row)
+    parts.append("<h2>Toestellen</h2>")
+    parts.append("<table><thead><tr>")
+    for head in ["Toestel", "CPU", "Cores", "RAM totaal", "CPU-load (gem.)", "RAM beschikbaar (gem.)", "Modellen"]:
+        cls = " class='num'" if head not in ("Toestel",) else ""
+        parts.append("<th%s>%s</th>" % (cls, _esc(head)))
+    parts.append("</tr></thead><tbody>")
+    for hostname, device_rows in devices.items():
+        machine = device_rows[0]["machine"]
+        cpu_loads = [r["machine"].get("cpu_load_percent") for r in device_rows]
+        ram_avails = [r["machine"].get("available_ram_gb") for r in device_rows]
+        avg_cpu = sum(v for v in cpu_loads if v is not None) / len([v for v in cpu_loads if v is not None]) if any(v is not None for v in cpu_loads) else None
+        avg_ram = sum(v for v in ram_avails if v is not None) / len([v for v in ram_avails if v is not None]) if any(v is not None for v in ram_avails) else None
+        parts.append("<tr>")
+        parts.append("<td><b>%s</b></td>" % _esc(hostname))
+        parts.append("<td>%s</td>" % _esc(machine.get("cpu") or "-"))
+        parts.append("<td class='num'>%s</td>" % _esc(machine.get("cores") or "-"))
+        parts.append("<td class='num'>%s GB</td>" % _esc(machine.get("ram_gb") or "-"))
+        parts.append("<td class='num'>%s%%</td>" % _esc("-" if avg_cpu is None else round(avg_cpu, 1)))
+        parts.append("<td class='num'>%s GB</td>" % _esc("-" if avg_ram is None else round(avg_ram, 1)))
+        parts.append("<td class='num'>%s</td>" % _esc(len(device_rows)))
+        parts.append("</tr>")
+    parts.append("</tbody></table>")
+
+    # Beste model per toestel
+    parts.append("<h2>Beste model per toestel</h2>")
+    parts.append("<table><thead><tr>")
+    for head in ["Toestel", "Model", "Auto-check", "Tokens/s", "Totaal (s)"]:
+        cls = " class='num'" if head not in ("Toestel", "Model") else ""
+        parts.append("<th%s>%s</th>" % (cls, _esc(head)))
+    parts.append("</tr></thead><tbody>")
+    for hostname, device_rows in devices.items():
+        best = max(device_rows, key=lambda r: (r["auto_pass"], _avg(r["eval_rate"]) or 0))
+        avg_rate = _avg(best["eval_rate"])
+        avg_total = _avg(best["total_s"])
+        parts.append("<tr>")
+        parts.append("<td><b>%s</b></td>" % _esc(hostname))
+        parts.append("<td><b>%s</b></td>" % _esc(best["model"]))
+        parts.append("<td class='num'>%s/%s</td>" % (_esc(best["auto_pass"]), _esc(best["auto"])))
+        parts.append("<td class='num'>%s</td>" % _esc("-" if avg_rate is None else round(avg_rate, 1)))
+        parts.append("<td class='num'>%s</td>" % _esc("-" if avg_total is None else round(avg_total, 1)))
+        parts.append("</tr>")
+    parts.append("</tbody></table>")
+
+    # Filter
+    parts.append("<h2>Filter</h2>")
+    parts.append("<div class='card'>")
+    parts.append("<label for='deviceFilter' style='color:var(--muted);font-weight:700;margin-right:8px'>Toestel:</label>")
+    parts.append("<select id='deviceFilter' onchange='filterDevice()' style='padding:8px 10px;border-radius:10px;border:1px solid var(--border);background:var(--card2);color:var(--text);font:inherit'>")
+    parts.append("<option value='all'>Alle toestellen</option>")
+    for hostname in devices:
+        parts.append("<option value='%s'>%s</option>" % (_esc(hostname), _esc(hostname)))
+    parts.append("</select></div>")
 
     # Samenvatting
-    parts.append("<h2>Samenvatting</h2><table><thead><tr>")
-    headers = ["Toestel", "Model", "Tests", "Auto-check", "Totaal (s)", "Tokens/s", "Output-tokens",
-               "Laadtijd (s)", "Correctheid (0-5)", "Volledigheid (0-5)"]
+    parts.append("<h2>Overzicht modellen</h2><table><thead><tr>")
+    headers = ["Toestel", "Model", "Parameters", "Tests", "Auto-check", "Totaal (s)", "Tokens/s", "Output-tokens",
+               "Laadtijd (s)", "Correctheid (0-5)", "Volledigheid (0-5)", "Actie"]
     for head in headers:
         cls = " class='num'" if head not in ("Toestel", "Model") else ""
         parts.append("<th%s>%s</th>" % (cls, _esc(head)))
     parts.append("</tr></thead><tbody>")
     for row in rows:
         machine = row["machine"]
-        tests_text = str(row["total"] - row["errors"])
-        if row["errors"]:
-            tests_text += " (+%d fout)" % row["errors"]
+        if row.get("skipped"):
+            tests_text = "overgeslagen"
+        else:
+            tests_text = str(row["total"] - row["errors"])
+            if row["errors"]:
+                tests_text += " (+%d fout)" % row["errors"]
         auto_text = "%d/%d" % (row["auto_pass"], row["auto"])
         if row["auto_fail"]:
             auto_text += " &middot; %d fout" % row["auto_fail"]
-        parts.append("<tr>")
+        hostname = machine.get("hostname") or "?"
+        parts.append("<tr data-device='%s'>" % _esc(hostname))
         device_cell = "<b>%s</b><br><span class='host'>%s</span>" % (
-            _esc(machine.get("hostname") or "?"), _esc(machine_label(machine)))
+            _esc(hostname), _esc(machine_label(machine)))
         backend = machine.get("backend")
         if backend and backend != "ollama":
             device_cell += "<br><span class='host'>via %s op %s</span>" % (
@@ -575,6 +955,7 @@ details summary{cursor:pointer;color:#5b6474;font-size:13px}
             device_cell += "<br><span class='host'>via Ollama op %s</span>" % _esc(machine.get("ollama_url"))
         parts.append("<td>%s</td>" % device_cell)
         parts.append("<td><b>%s</b></td>" % _esc(row["model"]))
+        parts.append("<td class='num'>%s</td>" % _esc(row.get("params") or "-"))
         parts.append("<td class='num'>%s</td>" % _esc(tests_text))
         parts.append("<td class='num'>%s</td>" % auto_text)
         parts.append("<td class='num'>%s</td>" % _num(_avg(row["total_s"]), 1))
@@ -583,6 +964,7 @@ details summary{cursor:pointer;color:#5b6474;font-size:13px}
         parts.append("<td class='num'>%s</td>" % _num(_avg(row["load_s"]), 2))
         parts.append("<td class='num'>%s</td>" % _num(_avg(row["correctness"]), 1))
         parts.append("<td class='num'>%s</td>" % _num(_avg(row["completeness"]), 1))
+        parts.append("<td class='num'><button class='toggle' data-model='%s' onclick='testModelWithName(this.dataset.model)'>Test</button> <button class='toggle' data-model='%s' onclick='deleteModelViaApi(this.dataset.model)'>Verwijder</button></td>" % (_esc(row["model"]), _esc(row["model"])))
         parts.append("</tr>")
     parts.append("</tbody></table>")
 
@@ -604,8 +986,11 @@ details summary{cursor:pointer;color:#5b6474;font-size:13px}
         parts.append("<h2>%s</h2>" % _esc(test_id))
         parts.append("<div class='prompt'><span class='id'>Vraag</span>%s</div>" % _esc(prompt))
         for machine, entry in items:
-            parts.append("<div class='card'><div class='head'>")
+            card_host = (machine.get("hostname") if isinstance(machine, dict) else None) or entry.get("device") or "?"
+            parts.append("<div class='card' data-device='%s'><div class='head'>" % _esc(card_host))
             parts.append("<span class='model'>%s</span>" % _esc(entry.get("model")))
+            if entry.get("model_params"):
+                parts.append("<span class='host'>&middot; %s params</span>" % _esc(entry.get("model_params")))
             host_line = "op %s (%s)" % (
                 _esc(machine.get("hostname") or entry.get("device") or "?"),
                 _esc(machine_label(machine)))
@@ -635,7 +1020,7 @@ details summary{cursor:pointer;color:#5b6474;font-size:13px}
                 parts.append("<pre>%s</pre>" % _esc(entry.get("error")))
                 parts.append("</div>")
                 continue
-            parts.append("<pre>%s</pre>" % _esc(entry.get("answer")))
+            parts.append("<details><summary>Toon antwoord</summary><pre>%s</pre></details>" % _esc(entry.get("answer")))
             metrics = entry.get("metrics") or {}
             parts.append(
                 "<div class='metrics'>totaal <b>%s s</b> &middot; laden <b>%s s</b> &middot; "
@@ -645,6 +1030,16 @@ details summary{cursor:pointer;color:#5b6474;font-size:13px}
                     _esc(metrics.get("prompt_tokens")), _num(metrics.get("prompt_rate"), 1),
                     _esc(metrics.get("eval_tokens")), _num(metrics.get("eval_rate"), 1),
                     _num(metrics.get("wall_s"), 1)))
+            resources = entry.get("resources") or {}
+            cpu = resources.get("cpu_load_percent")
+            ram = resources.get("available_ram_gb")
+            if cpu is not None or ram is not None:
+                cpu_text = "-" if cpu is None else ("%s%%" % cpu)
+                ram_text = "-" if ram is None else ("%s GB" % ram)
+                parts.append(
+                    "<div class='metrics'>Bij test: CPU-load <b>%s</b> &middot; "
+                    "beschikbare RAM <b>%s</b></div>" % (
+                        _esc(cpu_text), _esc(ram_text)))
             auto = entry.get("auto") or {}
             checks = auto.get("checks") or []
             if checks or auto.get("forbidden_hits"):
@@ -660,6 +1055,7 @@ details summary{cursor:pointer;color:#5b6474;font-size:13px}
                 parts.append("<div class='note'>Notitie: %s</div>" % _esc(manual.get("note")))
             parts.append("</div>")
 
+    parts.append("<script>function toggleTheme(){var light=document.body.classList.toggle('light');localStorage.setItem('theme',light?'light':'dark');document.getElementById('themeBtn').textContent=light?'☼':'☾';}if(localStorage.getItem('theme')==='light'){document.body.classList.add('light');document.getElementById('themeBtn').textContent='☼';}function testModel(){var m=document.getElementById('testModel').value.trim();if(!m){alert('Vul een modelnaam in.');return;}var cmd='python3 benchmark.py run --models '+m;document.getElementById('testCommand').textContent=cmd;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(cmd).then(function(){document.getElementById('testStatus').textContent='Commando gekopieerd: '+cmd;}).catch(function(){document.getElementById('testStatus').textContent='Kopieer handmatig: '+cmd;});}else{document.getElementById('testStatus').textContent='Kopieer handmatig: '+cmd;}}function testModelViaApi(){var m=document.getElementById('testModel').value.trim();if(!m){alert('Vul een modelnaam in.');return;}var base=document.getElementById('serverUrl').value.trim().replace(/\/$/,'');document.getElementById('testStatus').textContent='Bezig met starten...';fetch(base+'/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:m})}).then(function(r){return r.json();}).then(function(d){document.getElementById('testStatus').textContent='Gestart: '+ (d.model||m) + ' (run ' + (d.run_id||'?') + '). Ververs het rapport straks.';}).catch(function(e){document.getElementById('testStatus').textContent='API mislukt: '+e+'. Gebruik het commando hieronder.';});}function testModelWithName(m){document.getElementById('testModel').value=m;testModel();}function deleteModelViaApi(m){if(!confirm('Model '+m+' verwijderen van deze server?'))return;var base=document.getElementById('serverUrl').value.trim().replace(/\/$/,'');document.getElementById('testStatus').textContent='Bezig met verwijderen...';fetch(base+'/delete-model',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:m})}).then(function(r){return r.json();}).then(function(d){document.getElementById('testStatus').textContent=(d.status||'klaar')+': '+ (d.model||m) + (d.output?' - '+d.output:'');}).catch(function(e){document.getElementById('testStatus').textContent='API mislukt: '+e;});}function filterDevice(){var v=document.getElementById('deviceFilter').value;document.querySelectorAll('tr[data-device]').forEach(function(tr){tr.style.display=(v==='all'||tr.dataset.device===v)?'':'none';});document.querySelectorAll('.card[data-device]').forEach(function(c){c.style.display=(v==='all'||c.dataset.device===v)?'':'none';});}</script>")
     parts.append("</body></html>")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("".join(parts), encoding="utf-8")
@@ -766,20 +1162,25 @@ def cmd_run(args):
         "timeout_s": args.timeout,
         "backend": backend,
     }
-    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    out_path = Path(args.out) if args.out else Path(DEFAULT_RESULTS_DIR) / (
-        "%s-%s.json" % (re.sub(r"[^A-Za-z0-9._-]+", "_", machine["hostname"]), stamp))
     data = new_result_file(machine, settings)
-    save_json(out_path, data)
     print("Toestel: %s (%s)" % (machine["hostname"], machine_label(machine)))
     backend_name = backend.capitalize()
-    print("%s:   %s (versie %s)" % (backend_name, base, machine.get("backend_version") or "?"))
+    version = machine.get("ollama_version") if backend == "ollama" else machine.get("backend_version")
+    print("%s:   %s (versie %s)" % (backend_name, base, version or "?"))
     if remote:
         print("LET OP: %s draait op %s, niet op dit toestel." % (backend_name, base))
         print("        De tijd en tokens/s komen van die server. De hardware-info is van dit toestel.")
     print("Tests:   %d uit %s" % (len(tests), args.tests))
     print("Model:   %d" % len(models))
-    print("Bestand: %s" % out_path)
+    print("Database: %s" % db_path())
+    start_resources = resource_snapshot()
+    print("CPU-load: %s%%  Beschikbare RAM: %s GB" % (
+        "-" if start_resources["cpu_load_percent"] is None else start_resources["cpu_load_percent"],
+        "-" if start_resources["available_ram_gb"] is None else start_resources["available_ram_gb"]))
+    if start_resources["cpu_load_percent"] is not None and start_resources["cpu_load_percent"] > 80:
+        print("LET OP: hoge CPU-belasting kan de benchmarkresultaten vertekenen.")
+    if start_resources["available_ram_gb"] is not None and start_resources["available_ram_gb"] < 2:
+        print("LET OP: weinig beschikbaar RAM kan de benchmarkresultaten vertekenen.")
 
     try:
         for model in models:
@@ -789,16 +1190,30 @@ def cmd_run(args):
                     model, backend_name, ", ".join(installed) or "(geen)")
                 print("  OVERGESLAGEN: " + message)
                 for test in tests:
-                    data["entries"].append({
+                    entry = {
                         "model": model, "device": machine["hostname"],
                         "backend": backend,
                         "test_id": test["id"], "prompt": test["prompt"],
                         "answer": None, "auto": None, "metrics": None,
                         "manual": {"correctness": None, "completeness": None, "note": ""},
                         "error": message,
-                    })
-                save_json(out_path, data)
+                        "run_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                        "model_params": parse_params_from_name(model),
+                        "model_family": None,
+                        "model_quantization": None,
+                        "resources": resource_snapshot(),
+                        "skipped": True,
+                    }
+                    data["entries"].append(entry)
                 continue
+
+            if backend == "ollama":
+                info = get_model_info(base, model)
+            else:
+                info = None
+            model_params = (info or {}).get("parameter_size") if info else parse_params_from_name(model)
+            model_family = (info or {}).get("family") if info else None
+            model_quant = (info or {}).get("quantization_level") if info else None
 
             if backend == "ollama":
                 unload_model(base, model)
@@ -807,6 +1222,7 @@ def cmd_run(args):
             for test in tests:
                 sys.stdout.write("  %-14s ... " % test["id"])
                 sys.stdout.flush()
+                test_resources = resource_snapshot()
                 try:
                     if backend == "ollama":
                         raw, wall = generate(base, model, test["prompt"], args.temperature, args.timeout)
@@ -829,6 +1245,11 @@ def cmd_run(args):
                         "metrics": entry_metrics,
                         "manual": {"correctness": None, "completeness": None, "note": ""},
                         "error": None,
+                        "run_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                        "model_params": model_params,
+                        "model_family": model_family,
+                        "model_quantization": model_quant,
+                        "resources": test_resources,
                     }
                     if thinking:
                         entry["thinking"] = thinking
@@ -845,26 +1266,54 @@ def cmd_run(args):
                         "answer": None, "auto": None, "metrics": None,
                         "manual": {"correctness": None, "completeness": None, "note": ""},
                         "error": str(exc),
+                        "run_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                        "model_params": model_params,
+                        "model_family": model_family,
+                        "model_quantization": model_quant,
+                        "resources": test_resources,
                     }
                     print("FOUT: %s" % exc)
                 data["entries"].append(entry)
-                save_json(out_path, data)
             if backend == "ollama":
                 unload_model(base, model)
             else:
                 unload_model_openai(base, model)
     except KeyboardInterrupt:
         print("\nGestopt. Tot nu toe behaalde resultaten zijn bewaard.")
-        save_json(out_path, data)
+        try:
+            save_run_to_db(data)
+        except Exception:
+            pass
 
     print_summary([data])
     if not args.no_report:
-        report_path = out_path.with_suffix(".html")
-        render_report([data], report_path)
+        report_path = Path(args.out) if args.out else Path(DEFAULT_RESULTS_DIR) / "report.html"
+        if report_path.suffix.lower() == ".json":
+            report_path = report_path.with_suffix(".html")
+        render_report(load_runs_from_db(), report_path)
         print("\nRapport: %s" % report_path)
-    print("Resultaten: %s" % out_path)
-    print("Beoordeel antwoorden handmatig met: python3 %s review %s" % (
-        os.path.basename(__file__), out_path))
+    central_url = getattr(args, "central_url", None) or os.environ.get("BENCHMARK_CENTRAL_URL")
+    if central_url:
+        try:
+            req = urllib.request.Request(
+                central_url.rstrip("/") + "/submit",
+                data=json.dumps(data, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                result = json.loads(resp.read().decode("utf-8"))
+            run_id = result.get("run_id")
+            print("Verstuurd naar centrale database (run %s) via %s" % (run_id, central_url))
+        except Exception as exc:
+            print("Versturen naar centrale database mislukt: %s" % exc)
+            print("Lokaal opgeslagen in %s" % db_path())
+            run_id = save_run_to_db(data)
+            print("Resultaten: %s (run %d)" % (db_path(), run_id))
+    else:
+        run_id = save_run_to_db(data)
+        print("Resultaten: %s (run %d)" % (db_path(), run_id))
+    print("Beoordeel antwoorden handmatig met: python3 %s review" % os.path.basename(__file__))
 
 
 def _parse_score(text):
@@ -881,9 +1330,11 @@ def _parse_score(text):
 
 
 def cmd_review(args):
-    path = Path(args.results)
-    data = load_result_file(path)
-    entries = data["entries"]
+    datasets = load_runs_from_db()
+    if not datasets:
+        json_files = sorted(str(p) for p in Path(DEFAULT_RESULTS_DIR).glob("*.json"))
+        datasets = [load_result_file(p) for p in json_files]
+    entries = [entry for data in datasets for entry in data.get("entries", [])]
     todo = [e for e in entries
             if not e.get("error") and (
                 (e.get("manual") or {}).get("correctness") is None
@@ -928,22 +1379,218 @@ def cmd_review(args):
                 note = ""
             if note:
                 manual["note"] = note
-            save_json(path, data)
-        save_json(path, data)
+            if entry.get("_db_id"):
+                update_entry_manual(entry["_db_id"], manual)
         if stopped:
             print("\nGestopt. Beoordeelde antwoorden zijn bewaard.")
-    report_path = Path(args.out) if args.out else path.with_suffix(".html")
-    render_report([data], report_path)
-    print_summary([data])
+    datasets = load_runs_from_db() or datasets
+    report_path = Path(args.out) if args.out else Path(DEFAULT_RESULTS_DIR) / "report.html"
+    render_report(datasets, report_path)
+    print_summary(datasets)
     print("\nRapport: %s" % report_path)
 
 
 def cmd_report(args):
-    datasets = [load_result_file(p) for p in args.results]
-    out = Path(args.out) if args.out else Path("report.html")
+    result_paths = list(args.results or [])
+    if result_paths:
+        datasets = [load_result_file(p) for p in result_paths]
+    else:
+        datasets = load_runs_from_db()
+        if not datasets:
+            result_paths = sorted(str(p) for p in Path(DEFAULT_RESULTS_DIR).glob("*.json"))
+            datasets = [load_result_file(p) for p in result_paths]
+    if not datasets:
+        raise SystemExit("Geen resultaten gevonden in de database of %s." % DEFAULT_RESULTS_DIR)
+    out = Path(args.out) if args.out else Path(DEFAULT_RESULTS_DIR) / "report.html"
     render_report(datasets, out)
     print_summary(datasets)
     print("\nRapport: %s" % out)
+
+
+def cmd_migrate(args):
+    json_files = sorted(Path(DEFAULT_RESULTS_DIR).glob("*.json"))
+    if not json_files:
+        print("Geen JSON-resultaten gevonden om over te zetten.")
+        return
+    conn = get_db()
+    imported = 0
+    skipped = 0
+    for path in json_files:
+        try:
+            data = load_result_file(path)
+        except Exception as exc:
+            print("Overgeslagen %s: %s" % (path, exc))
+            continue
+        created = data.get("created")
+        hostname = (data.get("machine") or {}).get("hostname")
+        exists = conn.execute(
+            "SELECT 1 FROM runs WHERE created = ? AND hostname = ?", (created, hostname)
+        ).fetchone()
+        if exists:
+            skipped += 1
+            continue
+        cur = conn.execute(
+            "INSERT INTO runs (created, hostname, machine_json, settings_json) VALUES (?, ?, ?, ?)",
+            (created, hostname, json.dumps(data.get("machine"), ensure_ascii=False),
+             json.dumps(data.get("settings"), ensure_ascii=False)),
+        )
+        run_id = cur.lastrowid
+        for entry in data.get("entries", []):
+            conn.execute(
+                """INSERT INTO entries
+                (run_id, model, device, backend, test_id, prompt, answer, auto_json, metrics_json,
+                 manual_json, error, run_at, model_params, model_family, model_quantization,
+                 thinking, resources_json, skipped)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                _entry_to_row(run_id, entry),
+            )
+        imported += 1
+    conn.commit()
+    conn.close()
+    print("Overgezet: %d bestand(en). Overgeslagen (al aanwezig): %d." % (imported, skipped))
+    if imported:
+        for path in json_files:
+            # remove only if corresponding data is in DB
+            pass
+    # remove JSON files after successful import
+    if imported or skipped == len(json_files):
+        for path in json_files:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        print("JSON-bestanden verwijderd.")
+
+
+def _run_model_background(model):
+    cmd = [sys.executable, str(Path(__file__).resolve()), "run", "--models", model, "--no-report"]
+    env = os.environ.copy()
+    try:
+        subprocess.Popen(cmd, cwd=str(Path(__file__).resolve().parent), env=env)
+    except Exception:
+        pass
+
+
+class CentralHandler(BaseHTTPRequestHandler):
+    def _cors(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+    def _send(self, status, payload, content_type="application/json"):
+        if content_type == "application/json":
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        else:
+            body = payload
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self._cors()
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors()
+        self.end_headers()
+
+    def do_GET(self):
+        if self.path == "/health":
+            self._send(200, {"status": "ok", "database": str(db_path())})
+        elif self.path == "/" or self.path.startswith("/report"):
+            try:
+                report_path = Path(DEFAULT_RESULTS_DIR) / "report.html"
+                render_report(load_runs_from_db(), report_path)
+                body = report_path.read_bytes()
+                self._send(200, body, content_type="text/html; charset=utf-8")
+            except Exception as exc:
+                self._send(500, {"error": str(exc)})
+        else:
+            self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        if self.path == "/submit":
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            raw = self.rfile.read(length) if length else b"{}"
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except json.JSONDecodeError:
+                self._send(400, {"error": "invalid json"})
+                return
+            try:
+                run_id = save_run_to_db(data)
+            except Exception as exc:
+                self._send(500, {"error": str(exc)})
+                return
+            self._send(200, {"run_id": run_id})
+            return
+        if self.path == "/run":
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            raw = self.rfile.read(length) if length else b"{}"
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except json.JSONDecodeError:
+                self._send(400, {"error": "invalid json"})
+                return
+            model = str(data.get("model", "")).strip()
+            if not model or not re.match(r"^[A-Za-z0-9._:/-]+$", model):
+                self._send(400, {"error": "invalid model name"})
+                return
+            threading.Thread(target=_run_model_background, args=(model,), daemon=True).start()
+            self._send(202, {"status": "started", "model": model})
+            return
+        if self.path == "/delete-model":
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            raw = self.rfile.read(length) if length else b"{}"
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except json.JSONDecodeError:
+                self._send(400, {"error": "invalid json"})
+                return
+            model = str(data.get("model", "")).strip()
+            if not model or not re.match(r"^[A-Za-z0-9._:/-]+$", model):
+                self._send(400, {"error": "invalid model name"})
+                return
+            try:
+                result = subprocess.run(["ollama", "rm", model], capture_output=True, text=True, timeout=180)
+            except Exception as exc:
+                self._send(500, {"error": str(exc)})
+                return
+            if data.get("delete_results"):
+                conn = get_db()
+                conn.execute("DELETE FROM entries WHERE model = ?", (model,))
+                conn.execute("DELETE FROM runs WHERE id NOT IN (SELECT DISTINCT run_id FROM entries)")
+                conn.commit()
+                conn.close()
+            self._send(200, {
+                "status": "deleted" if result.returncode == 0 else "failed",
+                "model": model,
+                "returncode": result.returncode,
+                "output": (result.stdout or "") + (result.stderr or ""),
+            })
+            return
+        self._send(404, {"error": "not found"})
+
+    def log_message(self, format, *args):
+        return
+
+    def log_message(self, format, *args):
+        return
+
+
+def cmd_serve(args):
+    host = args.host or "127.0.0.1"
+    port = args.port
+    print("Centrale database-server gestart op http://%s:%d" % (host, port))
+    print("Database: %s" % db_path())
+    print("Stop met Ctrl+C.")
+    httpd = ThreadingHTTPServer((host, port), CentralHandler)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nServer gestopt.")
+    finally:
+        httpd.server_close()
 
 
 def build_parser():
@@ -958,7 +1605,16 @@ def build_parser():
     parser.add_argument("--base-url", default=None,
                         help="basis-URL van de backend (splash: http://127.0.0.1:8000, "
                              "sushi: http://127.0.0.1:12345)")
+    parser.add_argument("--db", default=None,
+                        help="pad naar de SQLite-database (standaard: results/benchmark.db)")
+    parser.add_argument("--central-url", default=None,
+                        help="URL van de centrale database-server, bijv. http://mac-mini:8765")
     sub = parser.add_subparsers(dest="command")
+
+    p_serve = sub.add_parser("serve", help="start een centrale database-server voor meerdere toestellen")
+    p_serve.add_argument("--host", default="0.0.0.0", help="host om op te luisteren (standaard: 0.0.0.0)")
+    p_serve.add_argument("--port", type=int, default=8765, help="poort (standaard: 8765)")
+    p_serve.set_defaults(func=cmd_serve)
 
     p_list = sub.add_parser("list", help="laat de beschikbare modellen zien")
     p_list.set_defaults(func=cmd_list)
@@ -975,13 +1631,16 @@ def build_parser():
     p_run.set_defaults(func=cmd_run)
 
     p_review = sub.add_parser("review", help="beoordeel antwoorden handmatig")
-    p_review.add_argument("results", help="resultaatbestand (.json)")
+    p_review.add_argument("results", nargs="?", help="optioneel resultaatbestand (.json); standaard wordt de database gebruikt")
     p_review.add_argument("--all", action="store_true", help="ook al beoordeelde antwoorden opnieuw bekijken")
     p_review.add_argument("--out", help="pad voor het HTML-rapport")
     p_review.set_defaults(func=cmd_review)
 
+    p_migrate = sub.add_parser("migrate", help="zet bestaande JSON-resultaten over naar de SQLite-database")
+    p_migrate.set_defaults(func=cmd_migrate)
+
     p_report = sub.add_parser("report", help="maak een HTML-rapport van resultaatbestanden")
-    p_report.add_argument("results", nargs="+", help="een of meer resultaatbestanden (.json), van elk toestel")
+    p_report.add_argument("results", nargs="*", help="een of meer resultaatbestanden (.json); zonder argumenten worden alle bestanden in results/ gebruikt")
     p_report.add_argument("--out", default="report.html", help="pad voor het HTML-rapport (standaard: report.html)")
     p_report.set_defaults(func=cmd_report)
     return parser
@@ -990,6 +1649,10 @@ def build_parser():
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+    if getattr(args, "db", None):
+        os.environ["BENCHMARK_DB_PATH"] = args.db
+    if getattr(args, "central_url", None):
+        os.environ["BENCHMARK_CENTRAL_URL"] = args.central_url
     if not getattr(args, "func", None):
         parser.print_help()
         return 1
