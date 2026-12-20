@@ -1,0 +1,9 @@
+# Gegenereerde resultaten en rapporten
+results/
+
+# Freebuff-werkmap
+.freebuff/
+
+# Python
+__pycache__/
+*.pyc

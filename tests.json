@@ -1,0 +1,41 @@
+{
+  "tests": [
+    {
+      "id": "fibonacci",
+      "prompt": "Schrijf een Python functie voor een Fibonacci reeks.",
+      "checks": [
+        "def\\s+\\w*fib",
+        "\\breturn\\b",
+        "(\\bfor\\b|\\bwhile\\b|recurs|\\bn\\s*-\\s*1\\b)"
+      ],
+      "forbidden": []
+    },
+    {
+      "id": "sqrt-144",
+      "prompt": "Wat is de vierkantswortel van 144?",
+      "checks": [
+        "\\b12\\b"
+      ],
+      "forbidden": []
+    },
+    {
+      "id": "spaans",
+      "prompt": "Hoe zeg je \"Mijn naam is Jurgen, en dit is mijn stem\" in het Spaans?",
+      "checks": [
+        "(me llamo|mi nombre es)",
+        "jurgen",
+        "(mi voz|voz)"
+      ],
+      "forbidden": []
+    },
+    {
+      "id": "yes-in-zin",
+      "prompt": "Staat er yes in de zin \"Yes we can\"?",
+      "checks": [
+        "\\bja\\b",
+        "\\byes\\b"
+      ],
+      "forbidden": []
+    }
+  ]
+}
