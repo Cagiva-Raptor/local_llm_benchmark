@@ -433,9 +433,30 @@ def resource_snapshot():
     }
 
 
-def machine_info(base, backend="ollama"):
+def machine_info(base, backend="ollama", device_name=None):
+    raw_hostname = socket.gethostname()
+    if not device_name:
+        device_name = os.environ.get("BENCHMARK_DEVICE_NAME") or os.environ.get("BENCHMARK_DEVICE")
+    if not device_name:
+        if raw_hostname == "OpenCode":
+            device_name = "pve3 - OpenCode"
+        else:
+            device_name = raw_hostname
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.connect(("8.8.8.8", 80))
+        ip_address = sock.getsockname()[0]
+        sock.close()
+    except Exception:
+        try:
+            ip_address = socket.gethostbyname(raw_hostname)
+        except Exception:
+            ip_address = None
     info = {
-        "hostname": socket.gethostname(),
+        "hostname": device_name,
+        "raw_hostname": raw_hostname,
+        "device_name": device_name,
+        "ip": ip_address,
         "system": platform.system(),
         "release": platform.release(),
         "arch": platform.machine(),
@@ -1155,7 +1176,7 @@ def cmd_run(args):
     if not models:
         raise SystemExit("Geen modellen opgegeven.")
 
-    machine = machine_info(base, backend=backend)
+    machine = machine_info(base, backend=backend, device_name=getattr(args, "device_name", None))
     remote = not machine.get("backend_local", True)
     settings = {
         "tests_file": str(args.tests),
@@ -1629,6 +1650,7 @@ def build_parser():
                        help="time-out per aanvraag in seconden (standaard: %d)" % DEFAULT_TIMEOUT)
     p_run.add_argument("--out", help="pad voor het resultaatbestand (.json)")
     p_run.add_argument("--no-report", action="store_true", help="geen HTML-rapport maken")
+    p_run.add_argument("--device-name", default=None, help="naam van dit toestel (standaard: hostnaam; env: BENCHMARK_DEVICE_NAME)")
     p_run.set_defaults(func=cmd_run)
 
     p_review = sub.add_parser("review", help="beoordeel antwoorden handmatig")
