@@ -123,6 +123,41 @@ def list_models(base):
     return models
 
 
+def resolve_model_name(model, installed):
+    """Zoek de naam zoals Ollama die kent (bijv. met :latest erachter)."""
+    if model in installed:
+        return model
+    if ":" not in model and model + ":latest" in installed:
+        return model + ":latest"
+    base_name = model.split(":")[0]
+    for name in installed:
+        if name.split(":")[0] == base_name:
+            return name
+    return None
+
+
+def friendly_error(message):
+    """Maak een Ollama-foutmelding begrijpelijker."""
+    text = str(message)
+    low = text.lower()
+    match = re.search(
+        r"model requires ([0-9.]+ ?[GM]i?B) but only ([0-9.]+ ?[GM]i?B) are available",
+        text, re.IGNORECASE)
+    if match:
+        return ("Model past niet in het geheugen: het model heeft %s nodig, maar er is %s vrij. "
+                "Sluit andere programma's af en probeer opnieuw." % (match.group(1), match.group(2)))
+    if "requires" in low and "available" in low and "model" in low:
+        return ("Model past niet in het geheugen. "
+                "Sluit andere programma's af en probeer opnieuw.")
+    match = re.search(
+        r"requires ollama version ([^ ]+) or newer \(current version is ([^)]+)\)",
+        text, re.IGNORECASE)
+    if match:
+        return ("Model vraagt om Ollama-versie %s of nieuwer, maar de huidige versie is %s. "
+                "Werk Ollama bij en probeer opnieuw." % (match.group(1), match.group(2)))
+    return text
+
+
 def pull_model(base, model):
     """Download een model via de Ollama API als het nog niet aanwezig is."""
     url = base.rstrip("/") + "/api/pull"
@@ -1247,6 +1282,10 @@ def cmd_run(args):
                     installed = [m["name"] for m in list_models(base)]
                 except Exception as exc:
                     print("  Download mislukt: %s" % exc)
+            resolved = resolve_model_name(model, installed)
+            if resolved and resolved != model:
+                print("  Gebruik bestaand model: %s" % resolved)
+                model = resolved
             if model not in installed:
                 message = "Model '%s' staat niet op de %s-server. Beschikbaar: %s" % (
                     model, backend_name, ", ".join(installed) or "(geen)")
@@ -1321,20 +1360,21 @@ def cmd_run(args):
                         _plain(metrics["total_s"], 1), metrics["eval_rate"] or 0,
                         metrics["eval_tokens"]))
                 except RuntimeError as exc:
+                    error_message = friendly_error(exc)
                     entry = {
                         "model": model, "device": machine["hostname"],
                         "backend": backend,
                         "test_id": test["id"], "prompt": test["prompt"],
                         "answer": None, "auto": None, "metrics": None,
                         "manual": {"correctness": None, "completeness": None, "note": ""},
-                        "error": str(exc),
+                        "error": error_message,
                         "run_at": datetime.datetime.now().isoformat(timespec="seconds"),
                         "model_params": model_params,
                         "model_family": model_family,
                         "model_quantization": model_quant,
                         "resources": test_resources,
                     }
-                    print("FOUT: %s" % exc)
+                    print("FOUT: %s" % error_message)
                 data["entries"].append(entry)
             if backend == "ollama":
                 unload_model(base, model)
