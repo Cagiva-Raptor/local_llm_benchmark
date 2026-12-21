@@ -900,6 +900,11 @@ h2{font-size:20px;margin:34px 0 12px;padding-top:10px;border-top:1px solid var(-
 table{border-collapse:collapse;width:100%;background:var(--card);border:1px solid var(--border);border-radius:16px;overflow:hidden;box-shadow:var(--shadow);font-size:13.5px}
 th,td{padding:11px 13px;text-align:left;border-bottom:1px solid var(--border);vertical-align:top}
 th{background:var(--card2);font-weight:800;white-space:nowrap;color:var(--muted)}
+th.sortable{cursor:pointer;user-select:none}
+th.sortable:hover{color:var(--text)}
+th.sortable::after{content:' \\2195';opacity:.4;font-size:11px}
+th.sortable.asc::after{content:' \\2191';opacity:1}
+th.sortable.desc::after{content:' \\2193';opacity:1}
 td.num,th.num{text-align:right;white-space:nowrap}
 tr:hover td{background:rgba(96,165,250,.06)}
 .prompt{background:var(--card);border-left:5px solid var(--accent);padding:14px 18px;border-radius:0 14px 14px 0;margin:10px 0 14px;box-shadow:var(--shadow)}
@@ -1012,7 +1017,8 @@ details[open] summary{margin-bottom:10px}
     parts.append("<option value='all'>Alle toestellen</option>")
     for hostname in devices:
         parts.append("<option value='%s'>%s</option>" % (_esc(hostname), _esc(hostname)))
-    parts.append("</select></div>")
+    parts.append("</select>")
+    parts.append("<label style='color:var(--muted);font-weight:700;margin-left:16px;cursor:pointer'><input type='checkbox' id='showHidden' onchange='applyHidden()' style='vertical-align:middle;margin-right:6px'>Toon overgeslagen en modellen met fouten</label></div>")
 
     # Samenvatting
     parts.append("<h2>Overzicht modellen</h2><table><thead><tr>")
@@ -1034,7 +1040,8 @@ details[open] summary{margin-bottom:10px}
         if row["auto_fail"]:
             auto_text += " &middot; %d fout" % row["auto_fail"]
         hostname = machine.get("hostname") or "?"
-        parts.append("<tr data-device='%s'>" % _esc(hostname))
+        hidden_attr = " data-hidden='1'" if (row.get("skipped") or row["errors"]) else ""
+        parts.append("<tr data-device='%s'%s>" % (_esc(hostname), hidden_attr))
         device_cell = "<b>%s</b><br><span class='host'>%s</span>" % (
             _esc(hostname), _esc(machine_label(machine)))
         backend = machine.get("backend")
@@ -1077,7 +1084,8 @@ details[open] summary{margin-bottom:10px}
         parts.append("<div class='prompt'><span class='id'>Vraag</span>%s</div>" % _esc(prompt))
         for machine, entry in items:
             card_host = (machine.get("hostname") if isinstance(machine, dict) else None) or entry.get("device") or "?"
-            parts.append("<div class='card' data-device='%s'><div class='head'>" % _esc(card_host))
+            hidden_attr = " data-hidden='1'" if entry.get("error") else ""
+            parts.append("<div class='card' data-device='%s'%s><div class='head'>" % (_esc(card_host), hidden_attr))
             parts.append("<span class='model'>%s</span>" % _esc(entry.get("model")))
             if entry.get("model_params"):
                 parts.append("<span class='host'>&middot; %s params</span>" % _esc(entry.get("model_params")))
@@ -1145,7 +1153,56 @@ details[open] summary{margin-bottom:10px}
                 parts.append("<div class='note'>Notitie: %s</div>" % _esc(manual.get("note")))
             parts.append("</div>")
 
-    parts.append("<script>function toggleTheme(){var light=document.body.classList.toggle('light');localStorage.setItem('theme',light?'light':'dark');document.getElementById('themeBtn').textContent=light?'☼':'☾';}if(localStorage.getItem('theme')==='light'){document.body.classList.add('light');document.getElementById('themeBtn').textContent='☼';}function testModel(){var m=document.getElementById('testModel').value.trim();if(!m){alert('Vul een modelnaam in.');return;}var cmd='python3 benchmark.py run --models '+m;document.getElementById('testCommand').textContent=cmd;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(cmd).then(function(){document.getElementById('testStatus').textContent='Commando gekopieerd: '+cmd;}).catch(function(){document.getElementById('testStatus').textContent='Kopieer handmatig: '+cmd;});}else{document.getElementById('testStatus').textContent='Kopieer handmatig: '+cmd;}}function testModelViaApi(){var m=document.getElementById('testModel').value.trim();if(!m){alert('Vul een modelnaam in.');return;}var base=document.getElementById('serverUrl').value.trim().replace(/\\/$/,'');document.getElementById('testStatus').textContent='Bezig met starten...';fetch(base+'/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:m})}).then(function(r){return r.json();}).then(function(d){document.getElementById('testStatus').textContent='Gestart: '+ (d.model||m) + ' (run ' + (d.run_id||'?') + '). Ververs het rapport straks.';}).catch(function(e){document.getElementById('testStatus').textContent='API mislukt: '+e+'. Gebruik het commando hieronder.';});}function testModelWithName(m){document.getElementById('testModel').value=m;testModel();}function deleteModelViaApi(m){if(!confirm('Model '+m+' verwijderen van deze server?'))return;var base=document.getElementById('serverUrl').value.trim().replace(/\\/$/,'');document.getElementById('testStatus').textContent='Bezig met verwijderen...';fetch(base+'/delete-model',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:m})}).then(function(r){return r.json();}).then(function(d){document.getElementById('testStatus').textContent=(d.status||'klaar')+': '+ (d.model||m) + (d.output?' - '+d.output:'');}).catch(function(e){document.getElementById('testStatus').textContent='API mislukt: '+e;});}function filterDevice(){var v=document.getElementById('deviceFilter').value;document.querySelectorAll('tr[data-device]').forEach(function(tr){tr.style.display=(v==='all'||tr.dataset.device===v)?'':'none';});document.querySelectorAll('.card[data-device]').forEach(function(c){c.style.display=(v==='all'||c.dataset.device===v)?'':'none';});}</script>")
+    parts.append("<script>function toggleTheme(){var light=document.body.classList.toggle('light');localStorage.setItem('theme',light?'light':'dark');document.getElementById('themeBtn').textContent=light?'☼':'☾';}if(localStorage.getItem('theme')==='light'){document.body.classList.add('light');document.getElementById('themeBtn').textContent='☼';}function testModel(){var m=document.getElementById('testModel').value.trim();if(!m){alert('Vul een modelnaam in.');return;}var cmd='python3 benchmark.py run --models '+m;document.getElementById('testCommand').textContent=cmd;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(cmd).then(function(){document.getElementById('testStatus').textContent='Commando gekopieerd: '+cmd;}).catch(function(){document.getElementById('testStatus').textContent='Kopieer handmatig: '+cmd;});}else{document.getElementById('testStatus').textContent='Kopieer handmatig: '+cmd;}}function testModelViaApi(){var m=document.getElementById('testModel').value.trim();if(!m){alert('Vul een modelnaam in.');return;}var base=document.getElementById('serverUrl').value.trim().replace(/\\/$/,'');document.getElementById('testStatus').textContent='Bezig met starten...';fetch(base+'/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:m})}).then(function(r){return r.json();}).then(function(d){document.getElementById('testStatus').textContent='Gestart: '+ (d.model||m) + ' (run ' + (d.run_id||'?') + '). Ververs het rapport straks.';}).catch(function(e){document.getElementById('testStatus').textContent='API mislukt: '+e+'. Gebruik het commando hieronder.';});}function testModelWithName(m){document.getElementById('testModel').value=m;testModel();}function deleteModelViaApi(m){if(!confirm('Model '+m+' verwijderen van deze server?'))return;var base=document.getElementById('serverUrl').value.trim().replace(/\\/$/,'');document.getElementById('testStatus').textContent='Bezig met verwijderen...';fetch(base+'/delete-model',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:m})}).then(function(r){return r.json();}).then(function(d){document.getElementById('testStatus').textContent=(d.status||'klaar')+': '+ (d.model||m) + (d.output?' - '+d.output:'');}).catch(function(e){document.getElementById('testStatus').textContent='API mislukt: '+e;});}function applyFilters(){var v=document.getElementById('deviceFilter').value;var showHidden=document.getElementById('showHidden').checked;document.querySelectorAll('tr[data-device], .card[data-device]').forEach(function(el){var okDevice=(v==='all'||el.dataset.device===v);var okHidden=showHidden||el.dataset.hidden!=='1';el.style.display=(okDevice&&okHidden)?'':'none';});}function filterDevice(){applyFilters();}function applyHidden(){applyFilters();}applyFilters();</script>")
+    parts.append("""<script>
+(function(){
+  function cellText(row, idx){
+    var cell = row.cells[idx];
+    return cell ? cell.textContent.replace(/\\s+/g, ' ').trim() : '';
+  }
+  function sortKey(text){
+    var t = text.trim();
+    var m = t.match(/^(\\d+(?:[.,]\\d+)?)\\s*\\/\\s*(\\d+)/);
+    if(m){ return parseFloat(m[1].replace(',', '.')) * 1000 + parseFloat(m[2]); }
+    if(t === '-' || t === ''){ return null; }
+    var n = t.replace(',', '.').match(/^-?\\d+(?:\\.\\d+)?$/);
+    if(n){ return parseFloat(n[0]); }
+    return null;
+  }
+  function sortTable(table, idx, dir){
+    var tbody = table.tBodies[0];
+    if(!tbody) return;
+    var rows = Array.prototype.slice.call(tbody.rows);
+    rows.sort(function(a, b){
+      var ta = cellText(a, idx), tb = cellText(b, idx);
+      var ka = sortKey(ta), kb = sortKey(tb);
+      if(ka !== null && kb !== null && ka !== kb){ return (ka - kb) * dir; }
+      if(ka !== null && kb === null){ return -1 * dir; }
+      if(ka === null && kb !== null){ return 1 * dir; }
+      return ta.localeCompare(tb, 'nl', {numeric:true}) * dir;
+    });
+    for(var i = 0; i < rows.length; i++){ tbody.appendChild(rows[i]); }
+  }
+  var tables = document.querySelectorAll('table');
+  for(var t = 0; t < tables.length; t++){
+    (function(table){
+      var ths = table.querySelectorAll('thead th');
+      for(var i = 0; i < ths.length; i++){
+        (function(th, idx){
+          th.classList.add('sortable');
+          th.title = 'Klik om te sorteren';
+          th.addEventListener('click', function(){
+            var dir = th.classList.contains('asc') ? -1 : 1;
+            for(var j = 0; j < ths.length; j++){ ths[j].classList.remove('asc', 'desc'); }
+            th.classList.add(dir === 1 ? 'asc' : 'desc');
+            sortTable(table, idx, dir);
+          });
+        })(ths[i], i);
+      }
+    })(tables[t]);
+  }
+})();
+</script>""")
     parts.append("</body></html>")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("".join(parts), encoding="utf-8")
