@@ -823,6 +823,20 @@ def init_db(conn):
             updated TEXT
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS jobs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            device TEXT,
+            model TEXT,
+            backend TEXT,
+            status TEXT DEFAULT 'pending',
+            created REAL,
+            claimed REAL,
+            finished REAL,
+            worker TEXT,
+            error TEXT
+        )
+    """)
     conn.commit()
 
 
@@ -1235,9 +1249,21 @@ details[open] summary{margin-bottom:10px}
 
     parts.append("<h2>Model testen via API</h2>")
     parts.append("<div class='card'>")
-    parts.append("<p>Met een draaiende centrale server (\"serve\") kan het rapport een model testen. De server voert de benchmark uit en slaat het resultaat in de database op.</p>")
+    parts.append("<p>Met een draaiende centrale server (\"serve\") kan het rapport een model testen. Kies het toestel: de server voert de test zelf uit, of zet hem in de wachtrij voor een worker op dat toestel (start daar <code>python3 benchmark.py --central-url ... worker</code>).</p>")
     parts.append("<label style='color:var(--muted);font-weight:700;margin-right:8px'>Server-URL:</label>")
+    local_device = canon(socket.gethostname())
+    test_devices = []
+    for name in list(devices.keys()) + list(device_infos.keys()):
+        if name != local_device and name not in test_devices:
+            test_devices.append(name)
     parts.append("<input id='serverUrl' type='text' value='http://127.0.0.1:8799' style='width:40%;max-width:320px;padding:8px 10px;border-radius:10px;border:1px solid var(--border);background:var(--card2);color:var(--text);font:inherit;margin-right:8px'>")
+    parts.append("<br><br>")
+    parts.append("<label style='color:var(--muted);font-weight:700;margin-right:8px'>Toestel:</label>")
+    parts.append("<select id='testDevice' style='padding:8px 10px;border-radius:10px;border:1px solid var(--border);background:var(--card2);color:var(--text);font:inherit;margin-right:8px'>")
+    parts.append("<option value='__local__'>Server (%s)</option>" % _esc(local_device))
+    for name in test_devices:
+        parts.append("<option value='%s'>%s</option>" % (_esc(name), _esc(name)))
+    parts.append("</select>")
     parts.append("<br><br>")
     parts.append("<label style='color:var(--muted);font-weight:700;margin-right:8px'>Platform:</label>")
     parts.append("<select id='testBackend' style='padding:8px 10px;border-radius:10px;border:1px solid var(--border);background:var(--card2);color:var(--text);font:inherit;margin-right:8px'>")
@@ -1457,7 +1483,7 @@ details[open] summary{margin-bottom:10px}
                 parts.append("<div class='note'>Notitie: %s</div>" % _esc(manual.get("note")))
             parts.append("</div>")
 
-    parts.append("<script>function toggleTheme(){var light=document.body.classList.toggle('light');localStorage.setItem('theme',light?'light':'dark');document.getElementById('themeBtn').textContent=light?'☼':'☾';}if(localStorage.getItem('theme')==='light'){document.body.classList.add('light');document.getElementById('themeBtn').textContent='☼';}function testModel(){var m=document.getElementById('testModel').value.trim();if(!m){alert('Vul een modelnaam in.');return;}var b=document.getElementById('testBackend').value;var base=(document.getElementById('serverUrl')||{}).value;if(base)base=base.trim().replace(/\\/$/,'');var cmd='python3 benchmark.py';if(base)cmd+=' --central-url '+base;cmd+=' run --models '+m+' --backend '+b;document.getElementById('testCommand').textContent=cmd;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(cmd).then(function(){document.getElementById('testStatus').textContent='Commando gekopieerd: '+cmd;}).catch(function(){document.getElementById('testStatus').textContent='Kopieer handmatig: '+cmd;});}else{document.getElementById('testStatus').textContent='Kopieer handmatig: '+cmd;}}function setStatus(t){document.getElementById('testStatus').textContent=t;}function initServerUrl(){var el=document.getElementById('serverUrl');if(el&&location.protocol.indexOf('http')===0){el.value=location.origin;}}function pollRun(base,m,n){fetch(base+'/active').then(function(r){return r.json();}).then(function(list){var me=(list||[]).filter(function(x){return x.model===m;})[0];if(me){setStatus('Bezig: '+m+' ('+(me.done||0)+'/'+(me.total||0)+' tests'+(me.test_id?', nu '+me.test_id:'')+')');setTimeout(function(){pollRun(base,m,n+1);},4000);}else if(n===0){setTimeout(function(){pollRun(base,m,n+1);},3000);}else{setStatus('Klaar: '+m+'. Ververs de pagina om het resultaat te zien.');}}).catch(function(e){setStatus('Status ophalen mislukt: '+e.message);});}function testModelViaApi(){var m=document.getElementById('testModel').value.trim();if(!m){alert('Vul een modelnaam in.');return;}var base=document.getElementById('serverUrl').value.trim().replace(/\\/$/,'');setStatus('Bezig met starten...');fetch(base+'/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:m,backend:document.getElementById('testBackend').value})}).then(function(r){return r.text().then(function(t){return {ok:r.ok,status:r.status,text:t};});}).then(function(res){var d={};try{d=JSON.parse(res.text);}catch(e){}if(!res.ok){throw new Error('server antwoordde '+res.status+': '+(d.error||res.text||'?'));}setStatus('Gestart: '+m+'. Test loopt...');pollRun(base,m,0);}).catch(function(e){setStatus('Mislukt: '+e.message+'. Gebruik het commando hieronder of kijk in het serverlog.');});}function testModelWithName(m){document.getElementById('testModel').value=m;testModel();}function deleteModelViaApi(m){if(!confirm('Model '+m+' verwijderen van deze server?'))return;var base=document.getElementById('serverUrl').value.trim().replace(/\\/$/,'');document.getElementById('testStatus').textContent='Bezig met verwijderen...';fetch(base+'/delete-model',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:m})}).then(function(r){return r.json();}).then(function(d){document.getElementById('testStatus').textContent=(d.status||'klaar')+': '+ (d.model||m) + (d.output?' - '+d.output:'');}).catch(function(e){document.getElementById('testStatus').textContent='API mislukt: '+e;});}function applyFilters(){var v=document.getElementById('deviceFilter').value;var showHidden=document.getElementById('showHidden').checked;document.querySelectorAll('tr[data-device], .card[data-device]').forEach(function(el){var okDevice=(v==='all'||el.dataset.device===v);var okHidden=showHidden||el.dataset.hidden!=='1';el.style.display=(okDevice&&okHidden)?'':'none';});}function filterDevice(){applyFilters();}function applyHidden(){applyFilters();}initServerUrl();applyFilters();</script>")
+    parts.append("<script>function toggleTheme(){var light=document.body.classList.toggle('light');localStorage.setItem('theme',light?'light':'dark');document.getElementById('themeBtn').textContent=light?'☼':'☾';}if(localStorage.getItem('theme')==='light'){document.body.classList.add('light');document.getElementById('themeBtn').textContent='☼';}function testModel(){var m=document.getElementById('testModel').value.trim();if(!m){alert('Vul een modelnaam in.');return;}var b=document.getElementById('testBackend').value;var base=(document.getElementById('serverUrl')||{}).value;if(base)base=base.trim().replace(/\\/$/,'');var cmd='python3 benchmark.py';if(base)cmd+=' --central-url '+base;cmd+=' run --models '+m+' --backend '+b;document.getElementById('testCommand').textContent=cmd;copyText(cmd).then(function(ok){document.getElementById('testStatus').textContent=(ok?'Commando gekopieerd: ':'Kopieer handmatig: ')+cmd;});}function copyText(t){function legacy(){try{var ta=document.createElement('textarea');ta.value=t;ta.setAttribute('readonly','');ta.style.position='fixed';ta.style.left='-9999px';document.body.appendChild(ta);ta.select();ta.setSelectionRange(0,t.length);var ok=document.execCommand('copy');document.body.removeChild(ta);return ok;}catch(e){return false;}}if(navigator.clipboard&&navigator.clipboard.writeText){return navigator.clipboard.writeText(t).then(function(){return true;},function(){return legacy();});}return Promise.resolve(legacy());}function setStatus(t){document.getElementById('testStatus').textContent=t;}function initServerUrl(){var el=document.getElementById('serverUrl');if(el&&location.protocol.indexOf('http')===0){el.value=location.origin;}}function pollRun(base,m,n){fetch(base+'/active').then(function(r){return r.json();}).then(function(list){var me=(list||[]).filter(function(x){return x.model===m;})[0];if(me){setStatus('Bezig: '+m+' ('+(me.done||0)+'/'+(me.total||0)+' tests'+(me.test_id?', nu '+me.test_id:'')+')');setTimeout(function(){pollRun(base,m,n+1);},4000);}else if(n===0){setTimeout(function(){pollRun(base,m,n+1);},3000);}else{setStatus('Klaar: '+m+'. Ververs de pagina om het resultaat te zien.');}}).catch(function(e){setStatus('Status ophalen mislukt: '+e.message);});}function testModelViaApi(){var m=document.getElementById('testModel').value.trim();if(!m){alert('Vul een modelnaam in.');return;}var base=document.getElementById('serverUrl').value.trim().replace(/\\/$/,'');setStatus('Bezig met starten...');fetch(base+'/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:m,backend:document.getElementById('testBackend').value,device:document.getElementById('testDevice').value})}).then(function(r){return r.text().then(function(t){return {ok:r.ok,status:r.status,text:t};});}).then(function(res){var d={};try{d=JSON.parse(res.text);}catch(e){}if(!res.ok){throw new Error('server antwoordde '+res.status+': '+(d.error||res.text||'?'));}setStatus((d.status==='queued'?'In wachtrij voor '+(d.device||'?')+'. ':'Gestart: ')+m+'. Test loopt...');pollRun(base,m,0);}).catch(function(e){setStatus('Mislukt: '+e.message+'. Gebruik het commando hieronder of kijk in het serverlog.');});}function testModelWithName(m){document.getElementById('testModel').value=m;testModel();}function deleteModelViaApi(m){if(!confirm('Model '+m+' verwijderen van deze server?'))return;var base=document.getElementById('serverUrl').value.trim().replace(/\\/$/,'');document.getElementById('testStatus').textContent='Bezig met verwijderen...';fetch(base+'/delete-model',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:m})}).then(function(r){return r.json();}).then(function(d){document.getElementById('testStatus').textContent=(d.status||'klaar')+': '+ (d.model||m) + (d.output?' - '+d.output:'');}).catch(function(e){document.getElementById('testStatus').textContent='API mislukt: '+e;});}function applyFilters(){var v=document.getElementById('deviceFilter').value;var showHidden=document.getElementById('showHidden').checked;document.querySelectorAll('tr[data-device], .card[data-device]').forEach(function(el){var okDevice=(v==='all'||el.dataset.device===v);var okHidden=showHidden||el.dataset.hidden!=='1';el.style.display=(okDevice&&okHidden)?'':'none';});}function filterDevice(){applyFilters();}function applyHidden(){applyFilters();}initServerUrl();applyFilters();</script>")
     parts.append("""<script>
 (function(){
   function cellText(row, idx){
@@ -2136,6 +2162,58 @@ class CentralHandler(BaseHTTPRequestHandler):
                 return
             self._send(200, {"status": "ok"})
             return
+        if self.path == "/jobs/claim":
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            raw = self.rfile.read(length) if length else b"{}"
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except json.JSONDecodeError:
+                self._send(400, {"error": "invalid json"})
+                return
+            device = _device_key(str(data.get("device") or ""))
+            try:
+                conn = get_db()
+                rows = conn.execute("SELECT * FROM jobs WHERE status = 'pending' ORDER BY id").fetchall()
+                job = None
+                for row in rows:
+                    if _device_key(row["device"]) == device:
+                        now = time.time()
+                        cur = conn.execute(
+                            "UPDATE jobs SET status='running', claimed=?, worker=? WHERE id=? AND status='pending'",
+                            (now, str(data.get("worker") or ""), row["id"]),
+                        )
+                        conn.commit()
+                        if cur.rowcount:
+                            job = {"id": row["id"], "device": row["device"], "model": row["model"],
+                                   "backend": row["backend"] or "ollama"}
+                        break
+                conn.close()
+            except Exception as exc:
+                self._send(500, {"error": str(exc)})
+                return
+            self._send(200, {"job": job})
+            return
+        if self.path == "/jobs/finish":
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            raw = self.rfile.read(length) if length else b"{}"
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except json.JSONDecodeError:
+                self._send(400, {"error": "invalid json"})
+                return
+            try:
+                conn = get_db()
+                conn.execute(
+                    "UPDATE jobs SET status='done', finished=?, error=? WHERE id=?",
+                    (time.time(), data.get("error"), int(data.get("id") or 0)),
+                )
+                conn.commit()
+                conn.close()
+            except Exception as exc:
+                self._send(500, {"error": str(exc)})
+                return
+            self._send(200, {"status": "ok"})
+            return
         if self.path == "/run":
             length = int(self.headers.get("Content-Length", "0") or 0)
             raw = self.rfile.read(length) if length else b"{}"
@@ -2152,8 +2230,25 @@ class CentralHandler(BaseHTTPRequestHandler):
             if backend not in BACKENDS:
                 self._send(400, {"error": "onbekende backend: %s" % backend})
                 return
-            threading.Thread(target=_run_model_background, args=(model,), kwargs={"backend": backend}, daemon=True).start()
-            self._send(202, {"status": "started", "model": model, "backend": backend})
+            device = str(data.get("device") or "").strip()
+            local = device in ("", "__local__") or _device_key(device) == _device_key(socket.gethostname())
+            if local:
+                threading.Thread(target=_run_model_background, args=(model,), kwargs={"backend": backend}, daemon=True).start()
+                self._send(202, {"status": "started", "model": model, "backend": backend, "device": _device_key(socket.gethostname())})
+                return
+            try:
+                conn = get_db()
+                cur = conn.execute(
+                    "INSERT INTO jobs (device, model, backend, status, created) VALUES (?, ?, ?, 'pending', ?)",
+                    (device, model, backend, time.time()),
+                )
+                job_id = cur.lastrowid
+                conn.commit()
+                conn.close()
+            except Exception as exc:
+                self._send(500, {"error": str(exc)})
+                return
+            self._send(202, {"status": "queued", "model": model, "backend": backend, "device": device, "job_id": job_id})
             return
         if self.path == "/delete-model":
             length = int(self.headers.get("Content-Length", "0") or 0)
@@ -2192,6 +2287,66 @@ class CentralHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format, *args):
         return
+
+
+def cmd_worker(args):
+    central = getattr(args, "central_url", None) or os.environ.get("BENCHMARK_CENTRAL_URL")
+    if not central:
+        raise SystemExit("Geef --central-url op of zet BENCHMARK_CENTRAL_URL.")
+    central = central.rstrip("/")
+    raw = socket.gethostname()
+    device = (getattr(args, "device_name", None) or os.environ.get("BENCHMARK_DEVICE_NAME")
+              or ("pve3 - OpenCode" if raw == "OpenCode" else raw))
+    interval = max(1, getattr(args, "interval", 3))
+    print("Worker gestart voor toestel '%s'. Server: %s" % (device, central), flush=True)
+    try:
+        send_device_info(collect_device_info(device), central, quiet=False)
+    except Exception:
+        pass
+    while True:
+        job = None
+        try:
+            req = urllib.request.Request(
+                central + "/jobs/claim",
+                data=json.dumps({"device": device, "worker": raw}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                job = (json.loads(resp.read().decode("utf-8") or "{}") or {}).get("job")
+        except Exception as exc:
+            print("Kan geen taak ophalen: %s" % exc, flush=True)
+        if not job:
+            if getattr(args, "once", False):
+                return
+            time.sleep(interval)
+            continue
+        model = job.get("model")
+        backend = job.get("backend") or "ollama"
+        print("Taak: %s (backend %s)" % (model, backend), flush=True)
+        cmd = [sys.executable, str(Path(__file__).resolve()), "--backend", backend,
+               "--central-url", central, "run", "--models", model, "--no-report",
+               "--device-name", device]
+        error = None
+        try:
+            rc = subprocess.run(cmd, cwd=str(Path(__file__).resolve().parent)).returncode
+            if rc != 0:
+                error = "exit %s" % rc
+        except Exception as exc:
+            error = str(exc)
+        try:
+            req = urllib.request.Request(
+                central + "/jobs/finish",
+                data=json.dumps({"id": job.get("id"), "error": error}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                resp.read()
+        except Exception:
+            pass
+        if getattr(args, "once", False):
+            return
 
 
 def cmd_serve(args):
@@ -2257,6 +2412,12 @@ def build_parser():
     p_info = sub.add_parser("device-info", help="haal toestelinfo (CPU, RAM, load) op en stuur die naar de server")
     p_info.add_argument("--device-name", default=None, help="naam van dit toestel (standaard: hostnaam; env: BENCHMARK_DEVICE_NAME)")
     p_info.set_defaults(func=cmd_device_info)
+
+    p_worker = sub.add_parser("worker", help="luistert naar testtaken van de centrale server en voert ze lokaal uit")
+    p_worker.add_argument("--device-name", default=None, help="naam van dit toestel (standaard: hostnaam; env: BENCHMARK_DEVICE_NAME)")
+    p_worker.add_argument("--interval", type=int, default=3, help="seconden tussen controles (standaard: 3)")
+    p_worker.add_argument("--once", action="store_true", help="een taak uitvoeren en stoppen")
+    p_worker.set_defaults(func=cmd_worker)
 
     p_migrate = sub.add_parser("migrate", help="zet bestaande JSON-resultaten over naar de SQLite-database")
     p_migrate.set_defaults(func=cmd_migrate)
