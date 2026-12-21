@@ -27,6 +27,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 
 TOOL_VERSION = 1
@@ -35,13 +36,16 @@ DEFAULT_RESULTS_DIR = "results"
 DEFAULT_DB_NAME = "benchmark.db"
 DEFAULT_TIMEOUT = 600
 
-BACKENDS = ("ollama", "splash", "sushi")
-BACKEND_DEFAULT_PORT = {"ollama": 11434, "splash": 8000, "sushi": 12345}
+BACKENDS = ("ollama", "llamacpp", "strata", "magnitude")
+BACKEND_DEFAULT_PORT = {"ollama": 11434, "llamacpp": 8080, "strata": 8080, "magnitude": 10100}
 BACKEND_DEFAULT_URL = {
     "ollama": "http://127.0.0.1:11434",
-    "splash": "http://127.0.0.1:8000",
-    "sushi": "http://127.0.0.1:12345",
+    "llamacpp": "http://127.0.0.1:8080",
+    "strata": "http://127.0.0.1:8080",
+    "magnitude": "http://127.0.0.1:10100",
 }
+BACKEND_PATH_PREFIX = {"ollama": "", "llamacpp": "", "strata": "", "magnitude": "/inference"}
+BACKEND_LABELS = {"ollama": "Ollama", "llamacpp": "Llama.cpp", "strata": "STRATA", "magnitude": "MAGNITUDE"}
 
 
 # --------------------------------------------------------------------------
@@ -106,7 +110,7 @@ def api(base, path, payload=None, timeout=30):
             pass
         raise RuntimeError("Ollama gaf HTTP %s op %s: %s" % (exc.code, url, detail or exc.reason))
     except urllib.error.URLError as exc:
-        raise RuntimeError("Geen verbinding met Ollama op %s (%s)" % (base, exc.reason))
+        raise RuntimeError("Geen verbinding met de backend op %s (%s)" % (base, exc.reason))
     except socket.timeout:
         raise RuntimeError("Ollama gaf geen antwoord binnen %s seconden (%s)" % (timeout, url))
 
@@ -272,9 +276,14 @@ def parse_params_from_name(name):
 # OpenAI-compatibele backends (Splash, Sushi)
 # --------------------------------------------------------------------------
 
-def list_models_openai(base):
+def list_models_openai(base, backend=None):
     """Haal de modellen op van een OpenAI-compatibele server (/v1/models)."""
-    data = api(base, "/v1/models")
+    prefix = _prefix(backend) if backend else ""
+    # Magnitude gebruikt /inference/v1/models
+    if not prefix and backend is None:
+        # probeer standaard; magnitude-pad apart afgehandeld via backend
+        pass
+    data = api(base, prefix + "/v1/models")
     models = []
     for item in data.get("data", []):
         name = item.get("id") or item.get("name")
@@ -283,18 +292,38 @@ def list_models_openai(base):
     return models
 
 
+def _prefix(backend):
+    return BACKEND_PATH_PREFIX.get(backend, "")
+
+
 def server_version_openai(base, backend):
-    """Probeer de versie van een Splash/Sushi-server op te halen."""
+    """Probeer de versie van een OpenAI-compatibele backend op te halen."""
+    prefix = _prefix(backend)
     try:
-        if backend == "splash":
-            data = api(base, "/status", timeout=5)
-            return (data.get("version") or data.get("splash_version")
-                    or data.get("build") or data.get("server_version"))
-        if backend == "sushi":
-            data = api(base, "/health", timeout=5)
-            return (data.get("version") or data.get("status")
-                    or data.get("sushi_version") or data.get("build"))
-    except RuntimeError:
+        # Magnitude/Strata/Llama.cpp stellen /health en /v1/models beschikbaar.
+        try:
+            data = api(base, prefix + "/health", timeout=5)
+            if isinstance(data, dict):
+                version = (data.get("version") or data.get("status")
+                           or data.get("build") or data.get("server_version"))
+                if version:
+                    return version
+        except RuntimeError:
+            pass
+        try:
+            data = api(base, prefix + "/v1/models", timeout=5)
+            if isinstance(data, dict):
+                return data.get("version") or "ok"
+        except RuntimeError:
+            pass
+        # Strata identity endpoint
+        try:
+            data = api(base, "/v1/status", timeout=5)
+            if isinstance(data, dict) and data.get("service"):
+                return data.get("service")
+        except RuntimeError:
+            pass
+    except Exception:
         return None
     return None
 
@@ -304,7 +333,8 @@ def unload_model_openai(base, model):
     return
 
 
-def generate_openai(base, model, prompt, temperature, timeout):
+def generate_openai(base, model, prompt, temperature, timeout, backend=None):
+    prefix = _prefix(backend) if backend else ""
     payload = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -312,7 +342,7 @@ def generate_openai(base, model, prompt, temperature, timeout):
         "temperature": temperature,
     }
     started = time.time()
-    data = api(base, "/v1/chat/completions", payload, timeout=timeout)
+    data = api(base, prefix + "/v1/chat/completions", payload, timeout=timeout)
     wall = time.time() - started
     return data, wall
 
@@ -421,11 +451,28 @@ def _cpu_name():
                         return line.split(":", 1)[1].strip()
         except Exception:
             pass
+    if system == "Windows":
+        name = _run(["powershell", "-NoProfile", "-Command",
+                     "(Get-CimInstance Win32_Processor | Select-Object -First 1).Name"])
+        if name:
+            return name.strip()
+        name = _run(["wmic", "cpu", "get", "name"])
+        lines = [line.strip() for line in name.splitlines()
+                 if line.strip() and line.strip().lower() != "name"]
+        if lines:
+            return lines[0]
     return platform.processor() or platform.machine() or "onbekend"
 
 
 def _cpu_load_percent():
     """Schatting van de CPU-belasting (1-minuut load / cores * 100)."""
+    if platform.system() == "Windows":
+        out = _run(["powershell", "-NoProfile", "-Command",
+                    "(Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average"])
+        try:
+            return round(float(out.replace(",", ".")), 1)
+        except Exception:
+            return None
     try:
         load1, _, _ = os.getloadavg()
     except (AttributeError, OSError):
@@ -538,14 +585,117 @@ def machine_info(base, backend="ollama", device_name=None):
         "backend": backend,
         "backend_url": base,
         "backend_local": is_local_endpoint(base),
+        "available_backends": [b for b in BACKENDS if is_backend_available(BACKEND_DEFAULT_URL[b], b)],
         "backend_version": None,
         "ollama_url": base if backend == "ollama" else None,
         "ollama_local": is_local_endpoint(base) if backend == "ollama" else None,
         "ollama_version": server_version(base) if backend == "ollama" else None,
     }
-    if backend in ("splash", "sushi"):
+    if backend != "ollama":
         info["backend_version"] = server_version_openai(base, backend)
     return info
+
+
+def is_backend_available(base, backend, timeout=3):
+    """Controleer of een backend op het opgegeven adres beschikbaar is."""
+    try:
+        if backend == "ollama":
+            v = server_version(base)
+            return v is not None
+        # Strata: controleer identity-endpoint
+        if backend == "strata":
+            try:
+                data = api(base, "/v1/status", timeout=timeout)
+                if isinstance(data, dict) and data.get("service") == "strata":
+                    return True
+            except RuntimeError:
+                pass
+        prefix = _prefix(backend)
+        try:
+            data = api(base, prefix + "/v1/models", timeout=timeout)
+            if isinstance(data, (dict, list)):
+                return True
+        except RuntimeError:
+            pass
+        try:
+            data = api(base, prefix + "/health", timeout=timeout)
+            return True
+        except RuntimeError:
+            return False
+    except Exception:
+        return False
+
+
+def _device_key(name):
+    """Maak toestelnamen gelijk, zodat oude en nieuwe namen samenvallen."""
+    name = (name or "?").strip() or "?"
+    if name.endswith(".local"):
+        name = name[:-6]
+    if name == "OpenCode":
+        name = "pve3 - OpenCode"
+    return name
+
+
+def collect_device_info(device_name=None):
+    """Haal hardware- en belastingsinfo van dit toestel op (Windows, Linux, macOS)."""
+    raw_hostname = socket.gethostname()
+    if not device_name:
+        device_name = os.environ.get("BENCHMARK_DEVICE_NAME") or os.environ.get("BENCHMARK_DEVICE")
+    if not device_name:
+        device_name = "pve3 - OpenCode" if raw_hostname == "OpenCode" else raw_hostname
+    info = {
+        "hostname": device_name,
+        "raw_hostname": raw_hostname,
+        "system": platform.system(),
+        "os": platform.platform(),
+        "arch": platform.machine(),
+        "cpu": _cpu_name(),
+        "cores": os.cpu_count(),
+        "ram_gb": _total_ram_gb(),
+        "cpu_load_percent": _cpu_load_percent(),
+        "available_ram_gb": _available_ram_gb(),
+        "python": platform.python_version(),
+        "updated": datetime.datetime.now().isoformat(timespec="seconds"),
+    }
+    # Controleer per platform of het lokaal beschikbaar is.
+    available = []
+    for backend in BACKENDS:
+        base = BACKEND_DEFAULT_URL[backend]
+        if is_backend_available(base, backend):
+            available.append(backend)
+    info["available_backends"] = available
+    if platform.system() == "Darwin":
+        info["model_id"] = _run(["sysctl", "-n", "hw.model"]) or None
+    return info
+
+
+def send_device_info(info, central_url=None, quiet=True):
+    """Stuur toestelinfo naar de centrale server, of bewaar die lokaal."""
+    central_url = central_url or os.environ.get("BENCHMARK_CENTRAL_URL")
+    if central_url:
+        try:
+            req = urllib.request.Request(
+                central_url.rstrip("/") + "/device-info",
+                data=json.dumps(info, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                resp.read()
+            if not quiet:
+                print("Toestelinfo verstuurd naar %s" % central_url)
+            return True
+        except Exception as exc:
+            if not quiet:
+                print("Toestelinfo versturen mislukt: %s" % exc)
+            return False
+    try:
+        save_device_info(info)
+        return True
+    except Exception as exc:
+        if not quiet:
+            print("Toestelinfo bewaren mislukt: %s" % exc)
+        return False
 
 
 def machine_label(info):
@@ -652,6 +802,25 @@ def init_db(conn):
             resources_json TEXT,
             skipped INTEGER DEFAULT 0,
             FOREIGN KEY (run_id) REFERENCES runs(id)
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS active_runs (
+            id TEXT PRIMARY KEY,
+            model TEXT,
+            device TEXT,
+            done INTEGER DEFAULT 0,
+            total INTEGER DEFAULT 0,
+            test_id TEXT,
+            started REAL,
+            updated REAL
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS devices (
+            name TEXT PRIMARY KEY,
+            info_json TEXT,
+            updated TEXT
         )
     """)
     conn.commit()
@@ -770,6 +939,54 @@ def load_runs_from_db():
     return datasets
 
 
+ACTIVE_MAX_AGE_S = 3600
+
+
+def load_active_runs(max_age=ACTIVE_MAX_AGE_S):
+    try:
+        conn = get_db()
+        cutoff = time.time() - max_age
+        rows = conn.execute(
+            "SELECT * FROM active_runs WHERE updated >= ? ORDER BY started", (cutoff,)
+        ).fetchall()
+        conn.close()
+        return [dict(row) for row in rows]
+    except Exception:
+        return []
+
+
+def save_device_info(info):
+    conn = get_db()
+    name = str(info.get("hostname") or "").strip()
+    if not name or name == "?":
+        conn.close()
+        raise ValueError("hostname ontbreekt")
+    conn.execute(
+        """INSERT INTO devices (name, info_json, updated) VALUES (?, ?, ?)
+        ON CONFLICT(name) DO UPDATE SET info_json=excluded.info_json, updated=excluded.updated""",
+        (name, json.dumps(info, ensure_ascii=False),
+         info.get("updated") or datetime.datetime.now().isoformat(timespec="seconds")),
+    )
+    conn.commit()
+    conn.close()
+
+
+def load_device_infos():
+    try:
+        conn = get_db()
+        rows = conn.execute("SELECT name, info_json FROM devices").fetchall()
+        conn.close()
+    except Exception:
+        return {}
+    infos = {}
+    for row in rows:
+        try:
+            infos[_device_key(row["name"])] = json.loads(row["info_json"] or "{}")
+        except Exception:
+            continue
+    return infos
+
+
 def update_entry_manual(db_id, manual):
     conn = get_db()
     conn.execute("UPDATE entries SET manual_json = ? WHERE id = ?",
@@ -875,9 +1092,12 @@ def _badge(text, kind):
     return '<span class="badge %s">%s</span>' % (kind, _esc(text))
 
 
-def render_report(datasets, out_path):
+def render_report(datasets, out_path, active=None):
     out_path = Path(out_path)
     rows = _summary_rows(datasets)
+    if active is None:
+        active = load_active_runs()
+    device_infos = load_device_infos()
 
     parts = []
     parts.append("<!doctype html><html lang='nl'><head><meta charset='utf-8'>")
@@ -897,6 +1117,14 @@ h2{font-size:20px;margin:34px 0 12px;padding-top:10px;border-top:1px solid var(-
 .stat{background:linear-gradient(180deg,var(--card),var(--card2));border:1px solid var(--border);border-radius:16px;padding:16px 18px;box-shadow:var(--shadow)}
 .stat .label{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.08em;font-weight:700}
 .stat .value{font-size:28px;font-weight:800;margin-top:6px}
+.stat .sub{color:var(--muted);font-size:11px;margin-top:6px;line-height:1.4}
+.rate-row{display:flex;justify-content:space-between;align-items:baseline;gap:14px;margin-top:6px;font-size:12.5px;color:var(--muted)}
+.rate-row b{color:var(--text);font-weight:800;font-size:16px}
+.running{background:var(--card);border:1px solid var(--accent);border-radius:14px;padding:12px 16px;margin:0 0 18px;box-shadow:var(--shadow)}
+.running b{color:var(--text)}
+.running ul{margin:8px 0 0;padding-left:20px}
+.running li{margin:3px 0}
+.running .dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:var(--accent2);box-shadow:0 0 0 4px rgba(52,211,153,.2);margin-right:8px;vertical-align:middle}
 table{border-collapse:collapse;width:100%;background:var(--card);border:1px solid var(--border);border-radius:16px;overflow:hidden;box-shadow:var(--shadow);font-size:13.5px}
 th,td{padding:11px 13px;text-align:left;border-bottom:1px solid var(--border);vertical-align:top}
 th{background:var(--card2);font-weight:800;white-space:nowrap;color:var(--muted)}
@@ -936,16 +1164,73 @@ details[open] summary{margin-bottom:10px}
     parts.append("<div class='meta'>Gemaakt op %s &middot; resultaatbestanden: %d &middot; modellen: %d</div>" % (
         _esc(datetime.datetime.now().strftime("%Y-%m-%d %H:%M")), len(datasets), len(rows)))
 
+    def _norm_name(value):
+        return re.sub(r"[^a-z0-9]", "", (value or "").lower())
+
+    all_names = set(device_infos.keys())
+    for row in rows:
+        all_names.add(_device_key(row["machine"].get("hostname")))
+    norms = {}
+    for name in sorted(all_names):
+        norms.setdefault(_norm_name(name), name)
+
+    def canon(name):
+        key = _device_key(name)
+        norm = _norm_name(key)
+        if norm.startswith("mac") and norm[3:] in norms:
+            return norms[norm[3:]]
+        return key
+
+    devices = {}
+    for row in rows:
+        hostname = canon(row["machine"].get("hostname"))
+        devices.setdefault(hostname, []).append(row)
+    merged_infos = {}
+    for key, info in device_infos.items():
+        merged_infos[canon(key)] = info
+    device_infos = merged_infos
+
+    parts.append("<div id='runningBar' class='running' style='display:%s'><span class='dot'></span><b>Nu bezig met testen</b><ul id='runningList'>" % ("block" if active else "none"))
+    if active:
+        for item in active:
+            total = item.get("total") or 0
+            done = item.get("done") or 0
+            progress = ""
+            if total:
+                progress = " (%d/%d tests" % (done, total)
+                if item.get("test_id"):
+                    progress += ", nu test %s" % _esc(item["test_id"])
+                progress += ")"
+            elif item.get("test_id"):
+                progress = " (nu test %s)" % _esc(item["test_id"])
+            parts.append("<li><b>%s</b> op <b>%s</b>%s</li>" % (
+                _esc(item.get("model") or "?"), _esc(item.get("device") or "?"), progress))
+    parts.append("</ul></div>")
+
     total_tests = sum((row["total"] - row["errors"]) for row in rows)
     total_auto = sum(row["auto"] for row in rows)
     total_auto_pass = sum(row["auto_pass"] for row in rows)
-    avg_rates = [r for row in rows for r in row["eval_rate"] if r is not None]
-    avg_rate = (sum(avg_rates) / len(avg_rates)) if avg_rates else None
     parts.append("<div class='stats'>")
     parts.append("<div class='stat'><div class='label'>Modellen</div><div class='value'>%s</div></div>" % _esc(len(rows)))
     parts.append("<div class='stat'><div class='label'>Tests</div><div class='value'>%s</div></div>" % _esc(total_tests))
     parts.append("<div class='stat'><div class='label'>Auto-checks</div><div class='value'>%s/%s</div></div>" % (_esc(total_auto_pass), _esc(total_auto)))
-    parts.append("<div class='stat'><div class='label'>Gem. tokens/s</div><div class='value'>%s</div></div>" % _esc(_plain(avg_rate, 1)))
+    per_device = {}
+    for row in rows:
+        hostname = canon(row["machine"].get("hostname"))
+        rate = _avg(row["eval_rate"])
+        if rate is not None:
+            per_device.setdefault(hostname, []).append(rate)
+    rates = []
+    for hostname, values in per_device.items():
+        values.sort(reverse=True)
+        top3 = values[:3]
+        rates.append((sum(top3) / len(top3), hostname))
+    rates.sort(reverse=True)
+    if rates:
+        parts.append("<div class='stat'><div class='label'>Gem. tokens/s top 3</div>")
+        for value, hostname in rates:
+            parts.append("<div class='rate-row'><span>%s</span><b>%s</b></div>" % (_esc(hostname), _esc(_plain(value, 1))))
+        parts.append("</div>")
     parts.append("</div>")
 
     parts.append("<h2>Model testen via API</h2>")
@@ -954,7 +1239,13 @@ details[open] summary{margin-bottom:10px}
     parts.append("<label style='color:var(--muted);font-weight:700;margin-right:8px'>Server-URL:</label>")
     parts.append("<input id='serverUrl' type='text' value='http://127.0.0.1:8799' style='width:40%;max-width:320px;padding:8px 10px;border-radius:10px;border:1px solid var(--border);background:var(--card2);color:var(--text);font:inherit;margin-right:8px'>")
     parts.append("<br><br>")
-    parts.append("<input id='testModel' type='text' placeholder='bijv. qwen3-vl:4b-instruct' style='width:60%;max-width:420px;padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:var(--card2);color:var(--text);font:inherit'>")
+    parts.append("<label style='color:var(--muted);font-weight:700;margin-right:8px'>Platform:</label>")
+    parts.append("<select id='testBackend' style='padding:8px 10px;border-radius:10px;border:1px solid var(--border);background:var(--card2);color:var(--text);font:inherit;margin-right:8px'>")
+    for b in BACKENDS:
+        parts.append("<option value='%s'>%s</option>" % (_esc(b), _esc(BACKEND_LABELS[b])))
+    parts.append("</select>")
+    parts.append("<br><br>")
+    parts.append("<input id='testModel' type='text' placeholder='bijv. inkling-2-mini' style='width:60%;max-width:420px;padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:var(--card2);color:var(--text);font:inherit'>")
     parts.append(" <button class='toggle' onclick='testModelViaApi()'>Test via API</button>")
     parts.append(" <button class='toggle' onclick='testModel()'>Kopieer commando</button>")
     parts.append("<pre id='testStatus'>Klaar.</pre>")
@@ -962,29 +1253,43 @@ details[open] summary{margin-bottom:10px}
     parts.append("</div>")
 
     # Toestellen
-    devices = {}
-    for row in rows:
-        hostname = row["machine"].get("hostname") or "?"
-        devices.setdefault(hostname, []).append(row)
     parts.append("<h2>Toestellen</h2>")
     parts.append("<table><thead><tr>")
-    for head in ["Toestel", "CPU", "Cores", "RAM totaal", "CPU-load (gem.)", "RAM beschikbaar (gem.)", "Modellen"]:
+    for head in ["Toestel", "CPU", "Cores", "RAM totaal", "CPU-load (gem.)", "RAM beschikbaar (gem.)", "Platforms", "Modellen"]:
         cls = " class='num'" if head not in ("Toestel",) else ""
         parts.append("<th%s>%s</th>" % (cls, _esc(head)))
     parts.append("</tr></thead><tbody>")
-    for hostname, device_rows in devices.items():
-        machine = device_rows[0]["machine"]
+    device_names = list(devices.keys())
+    for name in device_infos:
+        if name not in device_names:
+            device_names.append(name)
+    for hostname in device_names:
+        device_rows = devices.get(hostname, [])
+        machine = device_rows[0]["machine"] if device_rows else {}
+        info = device_infos.get(hostname) or {}
         cpu_loads = [r["machine"].get("cpu_load_percent") for r in device_rows]
         ram_avails = [r["machine"].get("available_ram_gb") for r in device_rows]
         avg_cpu = sum(v for v in cpu_loads if v is not None) / len([v for v in cpu_loads if v is not None]) if any(v is not None for v in cpu_loads) else None
         avg_ram = sum(v for v in ram_avails if v is not None) / len([v for v in ram_avails if v is not None]) if any(v is not None for v in ram_avails) else None
+        cpu = info.get("cpu") or machine.get("cpu")
+        cores = info.get("cores") or machine.get("cores")
+        ram = info.get("ram_gb") or machine.get("ram_gb")
+        cpu_pct = info.get("cpu_load_percent")
+        if cpu_pct is None:
+            cpu_pct = avg_cpu
+        ram_avail = info.get("available_ram_gb")
+        if ram_avail is None:
+            ram_avail = avg_ram
         parts.append("<tr>")
         parts.append("<td><b>%s</b></td>" % _esc(hostname))
-        parts.append("<td>%s</td>" % _esc(machine.get("cpu") or "-"))
-        parts.append("<td class='num'>%s</td>" % _esc(machine.get("cores") or "-"))
-        parts.append("<td class='num'>%s GB</td>" % _esc(machine.get("ram_gb") or "-"))
-        parts.append("<td class='num'>%s%%</td>" % _esc("-" if avg_cpu is None else round(avg_cpu, 1)))
-        parts.append("<td class='num'>%s GB</td>" % _esc("-" if avg_ram is None else round(avg_ram, 1)))
+        parts.append("<td>%s</td>" % _esc(cpu or "-"))
+        parts.append("<td class='num'>%s</td>" % _esc(cores or "-"))
+        parts.append("<td class='num'>%s GB</td>" % _esc(ram or "-"))
+        parts.append("<td class='num'>%s%%</td>" % _esc("-" if cpu_pct is None else round(cpu_pct, 1)))
+        parts.append("<td class='num'>%s GB</td>" % _esc("-" if ram_avail is None else round(ram_avail, 1)))
+        ab = info.get("available_backends") or machine.get("available_backends") or []
+        labels = [BACKEND_LABELS.get(b, b) for b in ab]
+        parts.append("<td>%s</td>" % _esc(", ".join(labels) if labels else "-"))
         parts.append("<td class='num'>%s</td>" % _esc(len(device_rows)))
         parts.append("</tr>")
     parts.append("</tbody></table>")
@@ -1039,15 +1344,14 @@ details[open] summary{margin-bottom:10px}
         auto_text = "%d/%d" % (row["auto_pass"], row["auto"])
         if row["auto_fail"]:
             auto_text += " &middot; %d fout" % row["auto_fail"]
-        hostname = machine.get("hostname") or "?"
+        hostname = canon(machine.get("hostname"))
         hidden_attr = " data-hidden='1'" if (row.get("skipped") or row["errors"]) else ""
         parts.append("<tr data-device='%s'%s>" % (_esc(hostname), hidden_attr))
-        device_cell = "<b>%s</b><br><span class='host'>%s</span>" % (
-            _esc(hostname), _esc(machine_label(machine)))
+        device_cell = "<b>%s</b>" % _esc(hostname)
         backend = machine.get("backend")
         if backend and backend != "ollama":
             device_cell += "<br><span class='host'>via %s op %s</span>" % (
-                _esc(backend.capitalize()), _esc(machine.get("backend_url")))
+                _esc(BACKEND_LABELS.get(backend, backend.capitalize())), _esc(machine.get("backend_url")))
         elif machine.get("ollama_local") is False:
             device_cell += "<br><span class='host'>via Ollama op %s</span>" % _esc(machine.get("ollama_url"))
         parts.append("<td>%s</td>" % device_cell)
@@ -1083,7 +1387,7 @@ details[open] summary{margin-bottom:10px}
         parts.append("<h2>%s</h2>" % _esc(test_id))
         parts.append("<div class='prompt'><span class='id'>Vraag</span>%s</div>" % _esc(prompt))
         for machine, entry in items:
-            card_host = (machine.get("hostname") if isinstance(machine, dict) else None) or entry.get("device") or "?"
+            card_host = canon((machine.get("hostname") if isinstance(machine, dict) else None) or entry.get("device"))
             hidden_attr = " data-hidden='1'" if entry.get("error") else ""
             parts.append("<div class='card' data-device='%s'%s><div class='head'>" % (_esc(card_host), hidden_attr))
             parts.append("<span class='model'>%s</span>" % _esc(entry.get("model")))
@@ -1095,7 +1399,7 @@ details[open] summary{margin-bottom:10px}
             backend = machine.get("backend") or entry.get("backend")
             if backend and backend != "ollama":
                 host_line += " via %s op %s" % (
-                    _esc(str(backend).capitalize()), _esc(machine.get("backend_url")))
+                    _esc(BACKEND_LABELS.get(str(backend).lower(), str(backend).capitalize())), _esc(machine.get("backend_url")))
             elif machine.get("ollama_local") is False:
                 host_line += " via Ollama op %s" % _esc(machine.get("ollama_url"))
             parts.append("<span class='host'>%s</span>" % host_line)
@@ -1153,7 +1457,7 @@ details[open] summary{margin-bottom:10px}
                 parts.append("<div class='note'>Notitie: %s</div>" % _esc(manual.get("note")))
             parts.append("</div>")
 
-    parts.append("<script>function toggleTheme(){var light=document.body.classList.toggle('light');localStorage.setItem('theme',light?'light':'dark');document.getElementById('themeBtn').textContent=light?'☼':'☾';}if(localStorage.getItem('theme')==='light'){document.body.classList.add('light');document.getElementById('themeBtn').textContent='☼';}function testModel(){var m=document.getElementById('testModel').value.trim();if(!m){alert('Vul een modelnaam in.');return;}var cmd='python3 benchmark.py run --models '+m;document.getElementById('testCommand').textContent=cmd;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(cmd).then(function(){document.getElementById('testStatus').textContent='Commando gekopieerd: '+cmd;}).catch(function(){document.getElementById('testStatus').textContent='Kopieer handmatig: '+cmd;});}else{document.getElementById('testStatus').textContent='Kopieer handmatig: '+cmd;}}function testModelViaApi(){var m=document.getElementById('testModel').value.trim();if(!m){alert('Vul een modelnaam in.');return;}var base=document.getElementById('serverUrl').value.trim().replace(/\\/$/,'');document.getElementById('testStatus').textContent='Bezig met starten...';fetch(base+'/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:m})}).then(function(r){return r.json();}).then(function(d){document.getElementById('testStatus').textContent='Gestart: '+ (d.model||m) + ' (run ' + (d.run_id||'?') + '). Ververs het rapport straks.';}).catch(function(e){document.getElementById('testStatus').textContent='API mislukt: '+e+'. Gebruik het commando hieronder.';});}function testModelWithName(m){document.getElementById('testModel').value=m;testModel();}function deleteModelViaApi(m){if(!confirm('Model '+m+' verwijderen van deze server?'))return;var base=document.getElementById('serverUrl').value.trim().replace(/\\/$/,'');document.getElementById('testStatus').textContent='Bezig met verwijderen...';fetch(base+'/delete-model',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:m})}).then(function(r){return r.json();}).then(function(d){document.getElementById('testStatus').textContent=(d.status||'klaar')+': '+ (d.model||m) + (d.output?' - '+d.output:'');}).catch(function(e){document.getElementById('testStatus').textContent='API mislukt: '+e;});}function applyFilters(){var v=document.getElementById('deviceFilter').value;var showHidden=document.getElementById('showHidden').checked;document.querySelectorAll('tr[data-device], .card[data-device]').forEach(function(el){var okDevice=(v==='all'||el.dataset.device===v);var okHidden=showHidden||el.dataset.hidden!=='1';el.style.display=(okDevice&&okHidden)?'':'none';});}function filterDevice(){applyFilters();}function applyHidden(){applyFilters();}applyFilters();</script>")
+    parts.append("<script>function toggleTheme(){var light=document.body.classList.toggle('light');localStorage.setItem('theme',light?'light':'dark');document.getElementById('themeBtn').textContent=light?'☼':'☾';}if(localStorage.getItem('theme')==='light'){document.body.classList.add('light');document.getElementById('themeBtn').textContent='☼';}function testModel(){var m=document.getElementById('testModel').value.trim();if(!m){alert('Vul een modelnaam in.');return;}var b=document.getElementById('testBackend').value;var base=(document.getElementById('serverUrl')||{}).value;if(base)base=base.trim().replace(/\\/$/,'');var cmd='python3 benchmark.py';if(base)cmd+=' --central-url '+base;cmd+=' run --models '+m+' --backend '+b;document.getElementById('testCommand').textContent=cmd;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(cmd).then(function(){document.getElementById('testStatus').textContent='Commando gekopieerd: '+cmd;}).catch(function(){document.getElementById('testStatus').textContent='Kopieer handmatig: '+cmd;});}else{document.getElementById('testStatus').textContent='Kopieer handmatig: '+cmd;}}function setStatus(t){document.getElementById('testStatus').textContent=t;}function initServerUrl(){var el=document.getElementById('serverUrl');if(el&&location.protocol.indexOf('http')===0){el.value=location.origin;}}function pollRun(base,m,n){fetch(base+'/active').then(function(r){return r.json();}).then(function(list){var me=(list||[]).filter(function(x){return x.model===m;})[0];if(me){setStatus('Bezig: '+m+' ('+(me.done||0)+'/'+(me.total||0)+' tests'+(me.test_id?', nu '+me.test_id:'')+')');setTimeout(function(){pollRun(base,m,n+1);},4000);}else if(n===0){setTimeout(function(){pollRun(base,m,n+1);},3000);}else{setStatus('Klaar: '+m+'. Ververs de pagina om het resultaat te zien.');}}).catch(function(e){setStatus('Status ophalen mislukt: '+e.message);});}function testModelViaApi(){var m=document.getElementById('testModel').value.trim();if(!m){alert('Vul een modelnaam in.');return;}var base=document.getElementById('serverUrl').value.trim().replace(/\\/$/,'');setStatus('Bezig met starten...');fetch(base+'/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:m,backend:document.getElementById('testBackend').value})}).then(function(r){return r.text().then(function(t){return {ok:r.ok,status:r.status,text:t};});}).then(function(res){var d={};try{d=JSON.parse(res.text);}catch(e){}if(!res.ok){throw new Error('server antwoordde '+res.status+': '+(d.error||res.text||'?'));}setStatus('Gestart: '+m+'. Test loopt...');pollRun(base,m,0);}).catch(function(e){setStatus('Mislukt: '+e.message+'. Gebruik het commando hieronder of kijk in het serverlog.');});}function testModelWithName(m){document.getElementById('testModel').value=m;testModel();}function deleteModelViaApi(m){if(!confirm('Model '+m+' verwijderen van deze server?'))return;var base=document.getElementById('serverUrl').value.trim().replace(/\\/$/,'');document.getElementById('testStatus').textContent='Bezig met verwijderen...';fetch(base+'/delete-model',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:m})}).then(function(r){return r.json();}).then(function(d){document.getElementById('testStatus').textContent=(d.status||'klaar')+': '+ (d.model||m) + (d.output?' - '+d.output:'');}).catch(function(e){document.getElementById('testStatus').textContent='API mislukt: '+e;});}function applyFilters(){var v=document.getElementById('deviceFilter').value;var showHidden=document.getElementById('showHidden').checked;document.querySelectorAll('tr[data-device], .card[data-device]').forEach(function(el){var okDevice=(v==='all'||el.dataset.device===v);var okHidden=showHidden||el.dataset.hidden!=='1';el.style.display=(okDevice&&okHidden)?'':'none';});}function filterDevice(){applyFilters();}function applyHidden(){applyFilters();}initServerUrl();applyFilters();</script>")
     parts.append("""<script>
 (function(){
   function cellText(row, idx){
@@ -1201,6 +1505,41 @@ details[open] summary{margin-bottom:10px}
       }
     })(tables[t]);
   }
+})();
+</script>""")
+    parts.append("""<script>
+(function(){
+  function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+  function renderRunning(list){
+    var bar=document.getElementById('runningBar');
+    var ul=document.getElementById('runningList');
+    if(!bar||!ul) return;
+    if(!list||!list.length){ bar.style.display='none'; ul.innerHTML=''; return; }
+    bar.style.display='block';
+    var html='';
+    for(var i=0;i<list.length;i++){
+      var it=list[i]||{};
+      var total=it.total||0, done=it.done||0, prog='';
+      if(total){ prog=' ('+done+'/'+total+' tests'+(it.test_id?', nu '+esc(it.test_id):'')+')'; }
+      else if(it.test_id){ prog=' (nu test '+esc(it.test_id)+')'; }
+      html+='<li><b>'+esc(it.model||'?')+'</b> op <b>'+esc(it.device||'?')+'</b>'+prog+'</li>';
+    }
+    ul.innerHTML=html;
+  }
+  function pollRunning(){
+    var base='';
+    var el=document.getElementById('serverUrl');
+    if(el) base=el.value.trim().replace(/\/$/,'');
+    if(!base){ setTimeout(pollRunning,8000); return; }
+    var wasActive=(document.getElementById('runningBar')||{}).style.display!=='none';
+    fetch(base+'/active').then(function(r){return r.json();}).then(function(list){
+      renderRunning(list);
+      var nowActive=!!(list&&list.length);
+      if(wasActive && !nowActive){ location.reload(); }
+      setTimeout(pollRunning, (nowActive?4000:8000));
+    }).catch(function(){ setTimeout(pollRunning,8000); });
+  }
+  if(document.getElementById('runningBar')){ pollRunning(); }
 })();
 </script>""")
     parts.append("</body></html>")
@@ -1262,7 +1601,7 @@ def cmd_list(args):
         base = normalize_url(getattr(args, "base_url", None),
                              default_port=BACKEND_DEFAULT_PORT[backend])
         try:
-            models = list_models_openai(base)
+            models = list_models_openai(base, backend=backend)
         except RuntimeError as exc:
             raise SystemExit(str(exc))
         if not models:
@@ -1271,6 +1610,15 @@ def cmd_list(args):
         print("%-55s" % "MODEL")
         for name in models:
             print("%-55s" % name)
+
+
+def cmd_device_info(args):
+    info = collect_device_info(getattr(args, "device_name", None))
+    print("Toestel: %s" % info["hostname"])
+    print("Systeem: %s (%s)" % (info["os"], info["arch"]))
+    print("CPU:     %s, %s cores, load %s%%" % (info["cpu"], info["cores"], info["cpu_load_percent"]))
+    print("RAM:     %s GB totaal, %s GB beschikbaar" % (info["ram_gb"], info["available_ram_gb"]))
+    send_device_info(info, getattr(args, "central_url", None), quiet=False)
 
 
 def cmd_run(args):
@@ -1288,7 +1636,7 @@ def cmd_run(args):
         if backend == "ollama":
             installed = [m["name"] for m in list_models(base)]
         else:
-            installed = list_models_openai(base)
+            installed = list_models_openai(base, backend=backend)
     except RuntimeError as exc:
         raise SystemExit(str(exc))
 
@@ -1303,6 +1651,50 @@ def cmd_run(args):
 
     machine = machine_info(base, backend=backend, device_name=getattr(args, "device_name", None))
     remote = not machine.get("backend_local", True)
+    active_id = uuid.uuid4().hex
+    central_url = getattr(args, "central_url", None) or os.environ.get("BENCHMARK_CENTRAL_URL")
+    try:
+        send_device_info(collect_device_info(getattr(args, "device_name", None)), central_url, quiet=False)
+    except Exception:
+        pass
+
+    def active_report(model_name, done, total, test_id=None, remove=False):
+        payload = {
+            "id": active_id, "model": model_name, "device": machine["hostname"],
+            "done": done, "total": total, "test_id": test_id,
+            "state": "done" if remove else "running",
+        }
+        if central_url:
+            try:
+                req = urllib.request.Request(
+                    central_url.rstrip("/") + "/active",
+                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    resp.read()
+            except Exception:
+                pass
+            return
+        try:
+            conn = get_db()
+            if remove:
+                conn.execute("DELETE FROM active_runs WHERE id = ?", (active_id,))
+            else:
+                now = time.time()
+                conn.execute(
+                    """INSERT INTO active_runs (id, model, device, done, total, test_id, started, updated)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET model=excluded.model, device=excluded.device,
+                    done=excluded.done, total=excluded.total, test_id=excluded.test_id,
+                    updated=excluded.updated""",
+                    (active_id, model_name, machine["hostname"], done, total, test_id, now, now),
+                )
+            conn.commit()
+            conn.close()
+        except Exception:
+            pass
     settings = {
         "tests_file": str(args.tests),
         "temperature": args.temperature,
@@ -1377,7 +1769,9 @@ def cmd_run(args):
                 unload_model(base, model)
             else:
                 unload_model_openai(base, model)
-            for test in tests:
+            active_report(model, 0, len(tests))
+            for test_idx, test in enumerate(tests):
+                active_report(model, test_idx, len(tests), test["id"])
                 sys.stdout.write("  %-14s ... " % test["id"])
                 sys.stdout.flush()
                 test_resources = resource_snapshot()
@@ -1388,7 +1782,7 @@ def cmd_run(args):
                         entry_metrics = extract_metrics(raw, wall)
                         thinking = raw.get("thinking")
                     else:
-                        raw, wall = generate_openai(base, model, test["prompt"], args.temperature, args.timeout)
+                        raw, wall = generate_openai(base, model, test["prompt"], args.temperature, args.timeout, backend=backend)
                         answer = extract_answer_openai(raw)
                         entry_metrics = extract_metrics_openai(raw, wall)
                         thinking = None
@@ -1433,6 +1827,7 @@ def cmd_run(args):
                     }
                     print("FOUT: %s" % error_message)
                 data["entries"].append(entry)
+            active_report(model, len(tests), len(tests), remove=True)
             if backend == "ollama":
                 unload_model(base, model)
             else:
@@ -1443,6 +1838,7 @@ def cmd_run(args):
             save_run_to_db(data)
         except Exception:
             pass
+    active_report("", 0, 0, remove=True)
 
     print_summary([data])
     if not args.no_report:
@@ -1621,13 +2017,15 @@ def cmd_migrate(args):
         print("JSON-bestanden verwijderd.")
 
 
-def _run_model_background(model):
-    cmd = [sys.executable, str(Path(__file__).resolve()), "run", "--models", model, "--no-report"]
+def _run_model_background(model, backend="ollama"):
+    cmd = [sys.executable, str(Path(__file__).resolve()), "--backend", backend, "run", "--models", model, "--no-report"]
     env = os.environ.copy()
     try:
+        print("[%s] test starten: %s" % (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), model), flush=True)
         subprocess.Popen(cmd, cwd=str(Path(__file__).resolve().parent), env=env)
-    except Exception:
-        pass
+    except Exception as exc:
+        print("[%s] test starten mislukt voor %s: %s" % (
+            datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), model, exc), flush=True)
 
 
 class CentralHandler(BaseHTTPRequestHandler):
@@ -1656,6 +2054,10 @@ class CentralHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             self._send(200, {"status": "ok", "database": str(db_path())})
+        elif self.path == "/active":
+            self._send(200, load_active_runs())
+        elif self.path == "/devices":
+            self._send(200, load_device_infos())
         elif self.path == "/" or self.path.startswith("/report"):
             try:
                 report_path = Path(DEFAULT_RESULTS_DIR) / "report.html"
@@ -1683,6 +2085,57 @@ class CentralHandler(BaseHTTPRequestHandler):
                 return
             self._send(200, {"run_id": run_id})
             return
+        if self.path == "/device-info":
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            raw = self.rfile.read(length) if length else b"{}"
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except json.JSONDecodeError:
+                self._send(400, {"error": "invalid json"})
+                return
+            hostname = str(data.get("hostname") or "").strip()
+            if not hostname or hostname == "?":
+                self._send(400, {"error": "hostname ontbreekt"})
+                return
+            data["hostname"] = hostname
+            try:
+                save_device_info(data)
+            except Exception as exc:
+                self._send(500, {"error": str(exc)})
+                return
+            self._send(200, {"status": "ok", "hostname": hostname})
+            return
+        if self.path == "/active":
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            raw = self.rfile.read(length) if length else b"{}"
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except json.JSONDecodeError:
+                self._send(400, {"error": "invalid json"})
+                return
+            try:
+                conn = get_db()
+                if data.get("state") == "done":
+                    conn.execute("DELETE FROM active_runs WHERE id = ?", (str(data.get("id") or ""),))
+                else:
+                    now = time.time()
+                    conn.execute(
+                        """INSERT INTO active_runs (id, model, device, done, total, test_id, started, updated)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET model=excluded.model, device=excluded.device,
+                        done=excluded.done, total=excluded.total, test_id=excluded.test_id,
+                        updated=excluded.updated""",
+                        (str(data.get("id") or uuid.uuid4().hex), str(data.get("model") or ""),
+                         str(data.get("device") or ""), int(data.get("done") or 0), int(data.get("total") or 0),
+                         data.get("test_id"), now, now),
+                    )
+                conn.commit()
+                conn.close()
+            except Exception as exc:
+                self._send(500, {"error": str(exc)})
+                return
+            self._send(200, {"status": "ok"})
+            return
         if self.path == "/run":
             length = int(self.headers.get("Content-Length", "0") or 0)
             raw = self.rfile.read(length) if length else b"{}"
@@ -1695,8 +2148,12 @@ class CentralHandler(BaseHTTPRequestHandler):
             if not model or not re.match(r"^[A-Za-z0-9._:/-]+$", model):
                 self._send(400, {"error": "invalid model name"})
                 return
-            threading.Thread(target=_run_model_background, args=(model,), daemon=True).start()
-            self._send(202, {"status": "started", "model": model})
+            backend = str(data.get("backend", "ollama")).strip().lower()
+            if backend not in BACKENDS:
+                self._send(400, {"error": "onbekende backend: %s" % backend})
+                return
+            threading.Thread(target=_run_model_background, args=(model,), kwargs={"backend": backend}, daemon=True).start()
+            self._send(202, {"status": "started", "model": model, "backend": backend})
             return
         if self.path == "/delete-model":
             length = int(self.headers.get("Content-Length", "0") or 0)
@@ -1760,10 +2217,10 @@ def build_parser():
                         help="Ollama-adres, bijvoorbeeld http://192.168.1.20:11434 "
                              "(standaard: OLLAMA_HOST of http://127.0.0.1:11434)")
     parser.add_argument("--backend", choices=BACKENDS, default="ollama",
-                        help="backend om te testen: ollama (standaard), splash of sushi")
+                        help="backend om te testen: ollama (standaard), llamacpp, strata of magnitude")
     parser.add_argument("--base-url", default=None,
-                        help="basis-URL van de backend (splash: http://127.0.0.1:8000, "
-                             "sushi: http://127.0.0.1:12345)")
+                        help="basis-URL van de backend (llamacpp/strata: http://127.0.0.1:8080, "
+                             "magnitude: http://127.0.0.1:10100)")
     parser.add_argument("--db", default=None,
                         help="pad naar de SQLite-database (standaard: results/benchmark.db)")
     parser.add_argument("--central-url", default=None,
@@ -1796,6 +2253,10 @@ def build_parser():
     p_review.add_argument("--all", action="store_true", help="ook al beoordeelde antwoorden opnieuw bekijken")
     p_review.add_argument("--out", help="pad voor het HTML-rapport")
     p_review.set_defaults(func=cmd_review)
+
+    p_info = sub.add_parser("device-info", help="haal toestelinfo (CPU, RAM, load) op en stuur die naar de server")
+    p_info.add_argument("--device-name", default=None, help="naam van dit toestel (standaard: hostnaam; env: BENCHMARK_DEVICE_NAME)")
+    p_info.set_defaults(func=cmd_device_info)
 
     p_migrate = sub.add_parser("migrate", help="zet bestaande JSON-resultaten over naar de SQLite-database")
     p_migrate.set_defaults(func=cmd_migrate)
