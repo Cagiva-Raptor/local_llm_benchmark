@@ -17,6 +17,8 @@ import json
 import os
 import platform
 import re
+import shutil
+import signal
 import socket
 import sqlite3
 import threading
@@ -602,14 +604,20 @@ def is_backend_available(base, backend, timeout=3):
         if backend == "ollama":
             v = server_version(base)
             return v is not None
-        # Strata: controleer identity-endpoint
+        # Strata: alleen beschikbaar als het identity-endpoint strata meldt.
         if backend == "strata":
             try:
                 data = api(base, "/v1/status", timeout=timeout)
-                if isinstance(data, dict) and data.get("service") == "strata":
-                    return True
+                return isinstance(data, dict) and data.get("service") == "strata"
             except RuntimeError:
-                pass
+                return False
+        # Een andere backend op dezelfde poort als Strata is geen Strata.
+        try:
+            data = api(base, "/v1/status", timeout=timeout)
+            if isinstance(data, dict) and data.get("service") == "strata":
+                return False
+        except RuntimeError:
+            pass
         prefix = _prefix(backend)
         try:
             data = api(base, prefix + "/v1/models", timeout=timeout)
@@ -837,6 +845,13 @@ def init_db(conn):
             error TEXT
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS workers (
+            device TEXT PRIMARY KEY,
+            last_seen REAL,
+            worker TEXT
+        )
+    """)
     conn.commit()
 
 
@@ -1001,6 +1016,29 @@ def load_device_infos():
     return infos
 
 
+WORKER_TIMEOUT_S = 20
+
+
+def load_workers():
+    try:
+        conn = get_db()
+        rows = conn.execute("SELECT device, last_seen, worker FROM workers").fetchall()
+        conn.close()
+    except Exception:
+        return {}
+    now = time.time()
+    out = {}
+    for row in rows:
+        age = max(0, now - (row["last_seen"] or 0))
+        out[_device_key(row["device"])] = {
+            "device": row["device"],
+            "last_seen": row["last_seen"],
+            "age_s": age,
+            "online": age <= WORKER_TIMEOUT_S,
+        }
+    return out
+
+
 def update_entry_manual(db_id, manual):
     conn = get_db()
     conn.execute("UPDATE entries SET manual_json = ? WHERE id = ?",
@@ -1047,6 +1085,12 @@ def _avg(values):
     return sum(values) / len(values)
 
 
+def _run_key(data):
+    if data.get("_run_id") is not None:
+        return "run:" + str(data.get("_run_id"))
+    return "file:" + str(data.get("created") or "")
+
+
 def _summary_rows(datasets):
     groups = {}
     for data in datasets:
@@ -1059,6 +1103,8 @@ def _summary_rows(datasets):
                 group = {
                     "machine": dict(machine, hostname=hostname),
                     "model": entry.get("model"),
+                    "latest_at": None,
+                    "latest_run": "",
                     "total": 0,
                     "errors": 0,
                     "skipped": 0,
@@ -1074,6 +1120,10 @@ def _summary_rows(datasets):
                     "completeness": [],
                 }
                 groups[key] = group
+            stamp = entry.get("run_at") or data.get("created")
+            if stamp and (group["latest_at"] is None or str(stamp) > str(group["latest_at"])):
+                group["latest_at"] = stamp
+                group["latest_run"] = _run_key(data)
             if entry.get("skipped"):
                 group["skipped"] += 1
                 continue
@@ -1116,13 +1166,23 @@ def render_report(datasets, out_path, active=None):
     parts = []
     parts.append("<!doctype html><html lang='nl'><head><meta charset='utf-8'>")
     parts.append("<meta name='viewport' content='width=device-width, initial-scale=1'>")
-    parts.append("<title>LLM benchmark-rapport</title><style>")
+    favicon = ("data:image/svg+xml," + ("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'>"
+        "<defs><linearGradient id='g' x1='0' y1='1' x2='1' y2='0'><stop offset='0' stop-color='%2360a5fa'/><stop offset='1' stop-color='%2334d399'/></linearGradient></defs>"
+        "<rect x='3' y='3' width='42' height='42' rx='12' fill='none' stroke='url(%23g)' stroke-width='4'/>"
+        "<rect x='11' y='27' width='6' height='11' rx='2' fill='url(%23g)'/>"
+        "<rect x='21' y='21' width='6' height='17' rx='2' fill='url(%23g)'/>"
+        "<rect x='31' y='12' width='6' height='26' rx='2' fill='url(%23g)'/></svg>"))
+    parts.append("<title>LLM benchmark-rapport</title>")
+    parts.append("<link rel='icon' type='image/svg+xml' href=\"%s\">" % favicon)
+    parts.append("<style>")
     parts.append("""
 *{box-sizing:border-box}
 :root{--bg:#0b1020;--bg2:#111827;--card:#151f32;--card2:#1b2640;--text:#e5e7eb;--muted:#94a3b8;--accent:#60a5fa;--accent2:#34d399;--danger:#f87171;--border:#26324a;--shadow:0 10px 30px rgba(0,0,0,.35)}
 body.light{--bg:#f8fafc;--bg2:#eef2ff;--card:#ffffff;--card2:#f1f5f9;--text:#0f172a;--muted:#475569;--accent:#2563eb;--accent2:#059669;--danger:#dc2626;--border:#dbe3ef;--shadow:0 8px 24px rgba(15,23,42,.08)}
 body{margin:0;padding:28px;font:15px/1.55 Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:radial-gradient(1200px 600px at 10% -10%,#1e3a8a33,transparent),radial-gradient(900px 500px at 100% 0%,#0ea5e922,transparent),var(--bg);color:var(--text);transition:background .25s,color .25s}
 .topbar{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-bottom:22px}
+.topbar-right{display:flex;align-items:center;gap:14px}
+.logo{height:44px;width:44px;flex:none;filter:drop-shadow(0 0 8px rgba(96,165,250,.35))}
 h1{font-size:34px;margin:0;letter-spacing:-.03em;background:linear-gradient(90deg,var(--accent),var(--accent2));-webkit-background-clip:text;background-clip:text;color:transparent}
 h2{font-size:20px;margin:34px 0 12px;padding-top:10px;border-top:1px solid var(--border);color:var(--text)}
 .meta{color:var(--muted);font-size:13px;margin-bottom:20px}
@@ -1158,6 +1218,8 @@ tr:hover td{background:rgba(96,165,250,.06)}
 .badge{display:inline-block;padding:4px 11px;border-radius:999px;font-size:12px;font-weight:800}
 .badge.ok{background:#14532d;color:#bbf7d0}
 .badge.fail{background:#7f1d1d;color:#fecaca}
+.err{color:var(--danger);font-weight:800}
+.skip{color:var(--muted)}
 .badge.none{background:var(--card2);color:var(--muted)}
 .badge.manual{background:#1e3a8a;color:#bfdbfe}
 body.light .badge.ok{background:#dcfce7;color:#166534}
@@ -1165,6 +1227,18 @@ body.light .badge.fail{background:#fee2e2;color:#991b1b}
 body.light .badge.none{background:#e5e7eb;color:#374151}
 body.light .badge.manual{background:#dbeafe;color:#1d4ed8}
 pre{white-space:pre-wrap;word-break:break-word;margin:10px 0;background:var(--card2);border:1px solid var(--border);border-radius:12px;padding:14px;font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+#testStatus.status-error{background:#7f1d1d;border-color:#ef4444;color:#fee2e2}
+#testStatus.status-warn{background:#7c2d12;border-color:#f59e0b;color:#ffedd5}
+.toggle:disabled{opacity:.45;cursor:not-allowed}
+.dropdown{position:relative;display:inline-block;vertical-align:middle}
+.dropdown-btn{border:1px solid var(--border);background:var(--card2);color:var(--text);border-radius:10px;padding:8px 28px 8px 10px;cursor:pointer;font:inherit;min-width:150px;text-align:left;position:relative}
+.dropdown-btn:after{content:'▾';position:absolute;right:10px;top:50%;transform:translateY(-50%);color:var(--muted)}
+.dropdown-btn.running{color:var(--accent2);font-weight:700}
+.dropdown-list{position:absolute;z-index:40;top:100%;left:0;margin-top:4px;min-width:160px;background:var(--card);border:1px solid var(--border);border-radius:10px;box-shadow:var(--shadow);overflow:hidden}
+.dropdown-item{padding:8px 12px;cursor:pointer;white-space:nowrap;color:var(--text)}
+.dropdown-item:hover{background:var(--card2)}
+.dropdown-item.selected{background:var(--card2);font-weight:700}
+.dropdown-item.running{color:var(--accent2);font-weight:700}
 .metrics{color:var(--muted);font-size:12.5px;margin-top:8px}
 .metrics b{color:var(--text);font-weight:800}
 .note{color:var(--text);font-size:13px;margin-top:8px}
@@ -1172,9 +1246,17 @@ details{margin-top:10px}
 details summary{cursor:pointer;color:var(--accent);font-size:13px;font-weight:700}
 details[open] summary{margin-bottom:10px}
 .footer{margin-top:34px;color:var(--muted);font-size:12px;text-align:center}
+dialog.test-dialog{background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:16px;padding:0;width:min(900px,92vw);box-shadow:var(--shadow)}
+dialog.test-dialog::backdrop{background:rgba(0,0,0,.6)}
+.dialog-head{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:14px 18px;border-bottom:1px solid var(--border);background:var(--card)}
+.dialog-head b{font-size:16px;word-break:break-word}
+.dialog-body{padding:16px 18px;overflow:auto;max-height:75vh}
+dialog.test-dialog h2{margin-top:18px}
+dialog.test-dialog h2:first-child{margin-top:0}
+#overviewTable tbody tr{cursor:pointer}
 """)
     parts.append("</style></head><body>")
-    parts.append("<div class='topbar'><h1>LLM benchmark-rapport</h1><button id='themeBtn' class='toggle' title='Thema wisselen' onclick='toggleTheme()'>☾</button></div>")
+    parts.append("<div class='topbar'><h1>LLM benchmark-rapport</h1><div class='topbar-right'><button id='themeBtn' class='toggle' title='Thema wisselen' onclick='toggleTheme()'>☾</button><svg class='logo' viewBox='0 0 48 48' role='img' aria-label='LLM benchmark logo'><defs><linearGradient id='logoGrad' x1='0' y1='1' x2='1' y2='0'><stop offset='0' stop-color='var(--accent)'/><stop offset='1' stop-color='var(--accent2)'/></linearGradient></defs><rect x='3' y='3' width='42' height='42' rx='12' fill='none' stroke='url(#logoGrad)' stroke-width='3'/><rect x='11' y='27' width='6' height='11' rx='2' fill='url(#logoGrad)'/><rect x='21' y='21' width='6' height='17' rx='2' fill='url(#logoGrad)'/><rect x='31' y='12' width='6' height='26' rx='2' fill='url(#logoGrad)'/></svg></div></div>")
     parts.append("<div class='meta'>Gemaakt op %s &middot; resultaatbestanden: %d &middot; modellen: %d</div>" % (
         _esc(datetime.datetime.now().strftime("%Y-%m-%d %H:%M")), len(datasets), len(rows)))
 
@@ -1203,6 +1285,7 @@ details[open] summary{margin-bottom:10px}
     for key, info in device_infos.items():
         merged_infos[canon(key)] = info
     device_infos = merged_infos
+    worker_infos = {canon(k): v for k, v in load_workers().items()}
 
     parts.append("<div id='runningBar' class='running' style='display:%s'><span class='dot'></span><b>Nu bezig met testen</b><ul id='runningList'>" % ("block" if active else "none"))
     if active:
@@ -1259,17 +1342,27 @@ details[open] summary{margin-bottom:10px}
     parts.append("<input id='serverUrl' type='text' value='http://127.0.0.1:8799' style='width:40%;max-width:320px;padding:8px 10px;border-radius:10px;border:1px solid var(--border);background:var(--card2);color:var(--text);font:inherit;margin-right:8px'>")
     parts.append("<br><br>")
     parts.append("<label style='color:var(--muted);font-weight:700;margin-right:8px'>Toestel:</label>")
-    parts.append("<select id='testDevice' style='padding:8px 10px;border-radius:10px;border:1px solid var(--border);background:var(--card2);color:var(--text);font:inherit;margin-right:8px'>")
+    parts.append("<select id='testDevice' onchange='updateBackendColors()' style='padding:8px 10px;border-radius:10px;border:1px solid var(--border);background:var(--card2);color:var(--text);font:inherit;margin-right:8px'>")
     parts.append("<option value='__local__'>Server (%s)</option>" % _esc(local_device))
     for name in test_devices:
-        parts.append("<option value='%s'>%s</option>" % (_esc(name), _esc(name)))
+        w = worker_infos.get(canon(name))
+        status = "worker online" if (w and w.get("online")) else "geen worker"
+        parts.append("<option value='%s'>%s (%s)</option>" % (_esc(name), _esc(name), _esc(status)))
     parts.append("</select>")
     parts.append("<br><br>")
     parts.append("<label style='color:var(--muted);font-weight:700;margin-right:8px'>Platform:</label>")
-    parts.append("<select id='testBackend' style='padding:8px 10px;border-radius:10px;border:1px solid var(--border);background:var(--card2);color:var(--text);font:inherit;margin-right:8px'>")
-    for b in BACKENDS:
-        parts.append("<option value='%s'>%s</option>" % (_esc(b), _esc(BACKEND_LABELS[b])))
-    parts.append("</select>")
+    parts.append("<span class='dropdown'>")
+    parts.append("<button type='button' id='testBackendBtn' class='dropdown-btn' onclick='toggleBackendList(event)' aria-haspopup='listbox' aria-expanded='false'>%s</button>" % _esc(BACKEND_LABELS[BACKENDS[0]]))
+    parts.append("<div id='testBackendList' class='dropdown-list' role='listbox' style='display:none'>")
+    for i, b in enumerate(BACKENDS):
+        parts.append("<div class='dropdown-item%s' role='option' data-value='%s' onclick='pickBackend(this.dataset.value)'>%s</div>" % (
+            " selected" if i == 0 else "", _esc(b), _esc(BACKEND_LABELS[b])))
+    parts.append("</div></span>")
+    parts.append("<input type='hidden' id='testBackend' value='%s'>" % _esc(BACKENDS[0]))
+    parts.append(" <span id='strataControls' style='display:none;align-items:center;gap:8px;flex-wrap:wrap;margin-left:8px'>")
+    parts.append("<button class='toggle' id='strataStart' onclick='strataStart()' disabled>Start</button>")
+    parts.append("<button class='toggle' id='strataStop' onclick='strataStop()' disabled>Stop</button>")
+    parts.append("</span>")
     parts.append("<br><br>")
     parts.append("<input id='testModel' type='text' placeholder='bijv. inkling-2-mini' style='width:60%;max-width:420px;padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:var(--card2);color:var(--text);font:inherit'>")
     parts.append(" <button class='toggle' onclick='testModelViaApi()'>Test via API</button>")
@@ -1281,7 +1374,7 @@ details[open] summary{margin-bottom:10px}
     # Toestellen
     parts.append("<h2>Toestellen</h2>")
     parts.append("<table><thead><tr>")
-    for head in ["Toestel", "CPU", "Cores", "RAM totaal", "CPU-load (gem.)", "RAM beschikbaar (gem.)", "Platforms", "Modellen"]:
+    for head in ["Toestel", "CPU", "Cores", "RAM totaal", "CPU-load (gem.)", "RAM beschikbaar (gem.)", "Platforms", "Worker", "Modellen"]:
         cls = " class='num'" if head not in ("Toestel",) else ""
         parts.append("<th%s>%s</th>" % (cls, _esc(head)))
     parts.append("</tr></thead><tbody>")
@@ -1316,6 +1409,12 @@ details[open] summary{margin-bottom:10px}
         ab = info.get("available_backends") or machine.get("available_backends") or []
         labels = [BACKEND_LABELS.get(b, b) for b in ab]
         parts.append("<td>%s</td>" % _esc(", ".join(labels) if labels else "-"))
+        w = worker_infos.get(hostname)
+        if w:
+            online = w.get("online")
+            parts.append("<td>%s</td>" % _badge("online" if online else "offline", "ok" if online else "fail"))
+        else:
+            parts.append("<td>-</td>")
         parts.append("<td class='num'>%s</td>" % _esc(len(device_rows)))
         parts.append("</tr>")
     parts.append("</tbody></table>")
@@ -1352,8 +1451,8 @@ details[open] summary{margin-bottom:10px}
     parts.append("<label style='color:var(--muted);font-weight:700;margin-left:16px;cursor:pointer'><input type='checkbox' id='showHidden' onchange='applyHidden()' style='vertical-align:middle;margin-right:6px'>Toon overgeslagen en modellen met fouten</label></div>")
 
     # Samenvatting
-    parts.append("<h2>Overzicht modellen</h2><table><thead><tr>")
-    headers = ["Toestel", "Model", "Parameters", "Tests", "Auto-check", "Totaal (s)", "Tokens/s", "Output-tokens",
+    parts.append("<h2>Overzicht modellen</h2><table id='overviewTable'><thead><tr>")
+    headers = ["Toestel", "Model", "Datum", "Parameters", "Tests", "Auto-check", "Totaal (s)", "Tokens/s", "Output-tokens",
                "Laadtijd (s)", "Correctheid (0-5)", "Volledigheid (0-5)", "Actie"]
     for head in headers:
         cls = " class='num'" if head not in ("Toestel", "Model") else ""
@@ -1361,18 +1460,26 @@ details[open] summary{margin-bottom:10px}
     parts.append("</tr></thead><tbody>")
     for row in rows:
         machine = row["machine"]
-        if row.get("skipped"):
-            tests_text = "overgeslagen"
-        else:
-            tests_text = str(row["total"] - row["errors"])
+        valid = row["total"] - row["errors"]
+        if row["total"] > 0:
+            tests_text = str(valid)
+            extras = []
             if row["errors"]:
-                tests_text += " (+%d fout)" % row["errors"]
+                extras.append("<span class='err'>+%d fout</span>" % row["errors"])
+            if row.get("skipped"):
+                extras.append("<span class='skip'>%d overgeslagen</span>" % row["skipped"])
+            if extras:
+                tests_text += " (" + ", ".join(extras) + ")"
+        elif row.get("skipped"):
+            tests_text = "<span class='skip'>overgeslagen</span>"
+        else:
+            tests_text = "0"
         auto_text = "%d/%d" % (row["auto_pass"], row["auto"])
         if row["auto_fail"]:
-            auto_text += " &middot; %d fout" % row["auto_fail"]
+            auto_text += " &middot; <span class='err'>%d fout</span>" % row["auto_fail"]
         hostname = canon(machine.get("hostname"))
-        hidden_attr = " data-hidden='1'" if (row.get("skipped") or row["errors"]) else ""
-        parts.append("<tr data-device='%s'%s>" % (_esc(hostname), hidden_attr))
+        hidden_attr = " data-hidden='1'" if (valid == 0 and (row.get("skipped") or row["errors"])) else ""
+        parts.append("<tr data-device='%s' data-model='%s' data-run='%s' title='Dubbelklik voor de testinhoud van deze datum'%s>" % (_esc(hostname), _esc(row["model"]), _esc(row.get("latest_run") or ""), hidden_attr))
         device_cell = "<b>%s</b>" % _esc(hostname)
         backend = machine.get("backend")
         if backend and backend != "ollama":
@@ -1382,8 +1489,10 @@ details[open] summary{margin-bottom:10px}
             device_cell += "<br><span class='host'>via Ollama op %s</span>" % _esc(machine.get("ollama_url"))
         parts.append("<td>%s</td>" % device_cell)
         parts.append("<td><b>%s</b></td>" % _esc(row["model"]))
+        latest = str(row.get("latest_at") or "").replace("T", " ")[:16]
+        parts.append("<td class='num'>%s</td>" % _esc(latest or "-"))
         parts.append("<td class='num'>%s</td>" % _esc(row.get("params") or "-"))
-        parts.append("<td class='num'>%s</td>" % _esc(tests_text))
+        parts.append("<td class='num'>%s</td>" % tests_text)
         parts.append("<td class='num'>%s</td>" % auto_text)
         parts.append("<td class='num'>%s</td>" % _num(_avg(row["total_s"]), 1))
         parts.append("<td class='num'>%s</td>" % _num(_avg(row["eval_rate"]), 1))
@@ -1405,17 +1514,18 @@ details[open] summary{margin-bottom:10px}
             if test_id not in entries_by_test:
                 tests_order.append(test_id)
                 entries_by_test[test_id] = []
-            entries_by_test[test_id].append((machine, entry))
+            entries_by_test[test_id].append((data, machine, entry))
 
     for test_id in tests_order:
         items = entries_by_test[test_id]
-        prompt = next((e.get("prompt") for _, e in items if e.get("prompt")), "")
+        prompt = next((e.get("prompt") for _, _, e in items if e.get("prompt")), "")
         parts.append("<h2>%s</h2>" % _esc(test_id))
         parts.append("<div class='prompt'><span class='id'>Vraag</span>%s</div>" % _esc(prompt))
-        for machine, entry in items:
+        for data, machine, entry in items:
             card_host = canon((machine.get("hostname") if isinstance(machine, dict) else None) or entry.get("device"))
             hidden_attr = " data-hidden='1'" if entry.get("error") else ""
-            parts.append("<div class='card' data-device='%s'%s><div class='head'>" % (_esc(card_host), hidden_attr))
+            card_stamp = _run_key(data)
+            parts.append("<div class='card' data-device='%s' data-model='%s' data-run='%s'%s><div class='head'>" % (_esc(card_host), _esc(entry.get("model")), _esc(card_stamp), hidden_attr))
             parts.append("<span class='model'>%s</span>" % _esc(entry.get("model")))
             if entry.get("model_params"):
                 parts.append("<span class='host'>&middot; %s params</span>" % _esc(entry.get("model_params")))
@@ -1483,7 +1593,65 @@ details[open] summary{margin-bottom:10px}
                 parts.append("<div class='note'>Notitie: %s</div>" % _esc(manual.get("note")))
             parts.append("</div>")
 
-    parts.append("<script>function toggleTheme(){var light=document.body.classList.toggle('light');localStorage.setItem('theme',light?'light':'dark');document.getElementById('themeBtn').textContent=light?'☼':'☾';}if(localStorage.getItem('theme')==='light'){document.body.classList.add('light');document.getElementById('themeBtn').textContent='☼';}function testModel(){var m=document.getElementById('testModel').value.trim();if(!m){alert('Vul een modelnaam in.');return;}var b=document.getElementById('testBackend').value;var base=(document.getElementById('serverUrl')||{}).value;if(base)base=base.trim().replace(/\\/$/,'');var cmd='python3 benchmark.py';if(base)cmd+=' --central-url '+base;cmd+=' run --models '+m+' --backend '+b;document.getElementById('testCommand').textContent=cmd;copyText(cmd).then(function(ok){document.getElementById('testStatus').textContent=(ok?'Commando gekopieerd: ':'Kopieer handmatig: ')+cmd;});}function copyText(t){function legacy(){try{var ta=document.createElement('textarea');ta.value=t;ta.setAttribute('readonly','');ta.style.position='fixed';ta.style.left='-9999px';document.body.appendChild(ta);ta.select();ta.setSelectionRange(0,t.length);var ok=document.execCommand('copy');document.body.removeChild(ta);return ok;}catch(e){return false;}}if(navigator.clipboard&&navigator.clipboard.writeText){return navigator.clipboard.writeText(t).then(function(){return true;},function(){return legacy();});}return Promise.resolve(legacy());}function setStatus(t){document.getElementById('testStatus').textContent=t;}function initServerUrl(){var el=document.getElementById('serverUrl');if(el&&location.protocol.indexOf('http')===0){el.value=location.origin;}}function pollRun(base,m,n){fetch(base+'/active').then(function(r){return r.json();}).then(function(list){var me=(list||[]).filter(function(x){return x.model===m;})[0];if(me){setStatus('Bezig: '+m+' ('+(me.done||0)+'/'+(me.total||0)+' tests'+(me.test_id?', nu '+me.test_id:'')+')');setTimeout(function(){pollRun(base,m,n+1);},4000);}else if(n===0){setTimeout(function(){pollRun(base,m,n+1);},3000);}else{setStatus('Klaar: '+m+'. Ververs de pagina om het resultaat te zien.');}}).catch(function(e){setStatus('Status ophalen mislukt: '+e.message);});}function testModelViaApi(){var m=document.getElementById('testModel').value.trim();if(!m){alert('Vul een modelnaam in.');return;}var base=document.getElementById('serverUrl').value.trim().replace(/\\/$/,'');setStatus('Bezig met starten...');fetch(base+'/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:m,backend:document.getElementById('testBackend').value,device:document.getElementById('testDevice').value})}).then(function(r){return r.text().then(function(t){return {ok:r.ok,status:r.status,text:t};});}).then(function(res){var d={};try{d=JSON.parse(res.text);}catch(e){}if(!res.ok){throw new Error('server antwoordde '+res.status+': '+(d.error||res.text||'?'));}setStatus((d.status==='queued'?'In wachtrij voor '+(d.device||'?')+'. ':'Gestart: ')+m+'. Test loopt...');pollRun(base,m,0);}).catch(function(e){setStatus('Mislukt: '+e.message+'. Gebruik het commando hieronder of kijk in het serverlog.');});}function testModelWithName(m){document.getElementById('testModel').value=m;testModel();}function deleteModelViaApi(m){if(!confirm('Model '+m+' verwijderen van deze server?'))return;var base=document.getElementById('serverUrl').value.trim().replace(/\\/$/,'');document.getElementById('testStatus').textContent='Bezig met verwijderen...';fetch(base+'/delete-model',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:m})}).then(function(r){return r.json();}).then(function(d){document.getElementById('testStatus').textContent=(d.status||'klaar')+': '+ (d.model||m) + (d.output?' - '+d.output:'');}).catch(function(e){document.getElementById('testStatus').textContent='API mislukt: '+e;});}function applyFilters(){var v=document.getElementById('deviceFilter').value;var showHidden=document.getElementById('showHidden').checked;document.querySelectorAll('tr[data-device], .card[data-device]').forEach(function(el){var okDevice=(v==='all'||el.dataset.device===v);var okHidden=showHidden||el.dataset.hidden!=='1';el.style.display=(okDevice&&okHidden)?'':'none';});}function filterDevice(){applyFilters();}function applyHidden(){applyFilters();}initServerUrl();applyFilters();</script>")
+    device_backends = {}
+    for name in [local_device] + test_devices:
+        info = device_infos.get(name) or {}
+        ab = info.get("available_backends")
+        if ab is None:
+            rows_for = devices.get(name) or []
+            ab = rows_for[0]["machine"].get("available_backends") if rows_for else []
+        device_backends[name] = ab or []
+    parts.append("<dialog id='testDialog' class='test-dialog'><div class='dialog-head'><b id='testDialogTitle'></b><button class='toggle' type='button' onclick='closeTestDialog()'>Sluiten</button></div><div id='testDialogBody' class='dialog-body'></div></dialog>")
+    parts.append("""<script>
+function openTestDialog(device, model, run){
+  var dlg=document.getElementById('testDialog');
+  var body=document.getElementById('testDialogBody');
+  var title=document.getElementById('testDialogTitle');
+  if(!dlg||!body) return;
+  if(title) title.textContent=model+' op '+device;
+  body.innerHTML='';
+  var heads=document.querySelectorAll('h2');
+  var found=0;
+  for(var i=0;i<heads.length;i++){
+    var h=heads[i];
+    var prompt=h.nextElementSibling;
+    if(!prompt||!prompt.classList.contains('prompt')) continue;
+    var cards=[];
+    var el=prompt.nextElementSibling;
+    while(el&&el.tagName!=='H2'){
+      if(el.classList&&el.classList.contains('card')&&el.dataset.device===device&&el.dataset.model===model&&el.dataset.run===run){ cards.push(el); }
+      el=el.nextElementSibling;
+    }
+    if(!cards.length) continue;
+    found++;
+    body.appendChild(h.cloneNode(true));
+    body.appendChild(prompt.cloneNode(true));
+    for(var j=0;j<cards.length;j++){
+      var c=cards[j].cloneNode(true);
+      c.style.display='';
+      body.appendChild(c);
+    }
+  }
+  if(!found){ body.innerHTML='<p>Geen testinhoud gevonden voor dit model op dit toestel.</p>'; }
+  if(dlg.showModal){ if(!dlg.open) dlg.showModal(); } else { dlg.setAttribute('open',''); }
+}
+function closeTestDialog(){ var dlg=document.getElementById('testDialog'); if(!dlg) return; if(dlg.close) dlg.close(); else dlg.removeAttribute('open'); }
+(function(){
+  var table=document.getElementById('overviewTable');
+  if(!table) return;
+  table.addEventListener('dblclick',function(ev){
+    if(ev.target.closest('button, a, input, select')) return;
+    var tr=ev.target.closest('tr');
+    if(!tr||!tr.dataset.model) return;
+    openTestDialog(tr.dataset.device, tr.dataset.model, tr.dataset.run);
+  });
+  var dlg=document.getElementById('testDialog');
+  if(dlg){ dlg.addEventListener('click',function(ev){ if(ev.target===dlg){ closeTestDialog(); } }); }
+})();
+</script>""")
+    parts.append("<script>var DEVICE_BACKENDS = %s; var MANAGED_BACKENDS = %s; var BACKEND_LABELS = %s;</script>" % (
+        json.dumps(device_backends), json.dumps(list(MANAGED_BACKENDS)), json.dumps(BACKEND_LABELS)))
+    parts.append("<script>function toggleTheme(){var light=document.body.classList.toggle('light');localStorage.setItem('theme',light?'light':'dark');document.getElementById('themeBtn').textContent=light?'☼':'☾';}if(localStorage.getItem('theme')==='light'){document.body.classList.add('light');document.getElementById('themeBtn').textContent='☼';}function testModel(){var m=document.getElementById('testModel').value.trim();if(!m){alert('Vul een modelnaam in.');return;}var b=document.getElementById('testBackend').value;var base=(document.getElementById('serverUrl')||{}).value;if(base)base=base.trim().replace(/\\/$/,'');var cmd='python3 benchmark.py';if(base)cmd+=' --central-url '+base;cmd+=' run --models '+m+' --backend '+b;document.getElementById('testCommand').textContent=cmd;copyText(cmd).then(function(ok){setStatus((ok?'Commando gekopieerd: ':'Kopieer handmatig: ')+cmd, ok?'':'warn');});}function copyText(t){function legacy(){try{var ta=document.createElement('textarea');ta.value=t;ta.setAttribute('readonly','');ta.style.position='fixed';ta.style.left='-9999px';document.body.appendChild(ta);ta.select();ta.setSelectionRange(0,t.length);var ok=document.execCommand('copy');document.body.removeChild(ta);return ok;}catch(e){return false;}}if(navigator.clipboard&&navigator.clipboard.writeText){return navigator.clipboard.writeText(t).then(function(){return true;},function(){return legacy();});}return Promise.resolve(legacy());}function setStatus(t,k){var el=document.getElementById('testStatus');el.textContent=t;el.classList.remove('status-error','status-warn');if(k==='error')el.classList.add('status-error');else if(k==='warn')el.classList.add('status-warn');}function strataBase(){var b=(document.getElementById('serverUrl')||{value:''}).value.trim();while(b.slice(-1)==='/'){b=b.slice(0,-1);}return b;}function refreshStrata(){var base=strataBase();if(!base)return;var b=(document.getElementById('testBackend')||{value:'ollama'}).value;fetch(base+'/backend-status').then(function(r){return r.json();}).then(function(d){var s=(d||{})[b];if(!s)return;var sb=document.getElementById('strataStart');var pb=document.getElementById('strataStop');if(!sb||!pb)return;if(!s.managed){sb.textContent='Start';sb.disabled=true;pb.disabled=true;return;}if(s.running){sb.textContent='Herstart';sb.disabled=false;pb.disabled=false;}else{sb.textContent='Start';sb.disabled=false;pb.disabled=true;}}).catch(function(){});}function toggleStrataControls(){var box=document.getElementById('strataControls');if(!box)return;var sel=document.getElementById('testBackend');var b=sel?sel.value:'ollama';var managed=(typeof MANAGED_BACKENDS!=='undefined')&&MANAGED_BACKENDS.indexOf(b)>=0;box.style.display=managed?'inline-flex':'none';if(managed)refreshStrata();}function colorBackendOptions(available){var set={};(available||[]).forEach(function(b){set[b]=true;});window.BACKEND_RUNNING=set;var list=document.getElementById('testBackendList');if(list){var items=list.querySelectorAll('.dropdown-item');for(var i=0;i<items.length;i++){if(set[items[i].dataset.value]){items[i].classList.add('running');}else{items[i].classList.remove('running');}}}updateBackendButtonColor();}function updateBackendButtonColor(){var btn=document.getElementById('testBackendBtn');var hid=document.getElementById('testBackend');if(!btn||!hid)return;var set=window.BACKEND_RUNNING||{};if(set[hid.value]){btn.classList.add('running');}else{btn.classList.remove('running');}}function toggleBackendList(ev){if(ev)ev.stopPropagation();var list=document.getElementById('testBackendList');var btn=document.getElementById('testBackendBtn');if(!list)return;var open=list.style.display!=='none';list.style.display=open?'none':'block';if(btn)btn.setAttribute('aria-expanded',open?'false':'true');}function pickBackend(value){var hid=document.getElementById('testBackend');var btn=document.getElementById('testBackendBtn');var list=document.getElementById('testBackendList');if(hid)hid.value=value;if(list){list.style.display='none';var items=list.querySelectorAll('.dropdown-item');for(var i=0;i<items.length;i++){var it=items[i];var isSel=(it.dataset.value===value);if(isSel){it.classList.add('selected');if(btn)btn.textContent=it.textContent;}else{it.classList.remove('selected');}}}updateBackendButtonColor();toggleStrataControls();}function updateBackendColors(){var dev=document.getElementById('testDevice');var isLocal=!dev||dev.value==='__local__';if(isLocal){var base=strataBase();if(!base){colorBackendOptions([]);return;}fetch(base+'/backend-status').then(function(r){return r.json();}).then(function(d){var avail=[];for(var k in (d||{})){if(d[k]&&d[k].running)avail.push(k);}colorBackendOptions(avail);}).catch(function(){});}else{var map=(typeof DEVICE_BACKENDS!=='undefined')?DEVICE_BACKENDS:{};colorBackendOptions(map[dev.value]||[]);}}function backendLabel(b){return (typeof BACKEND_LABELS!=='undefined'&&BACKEND_LABELS[b])?BACKEND_LABELS[b]:b;}function strataStart(){var base=strataBase();if(!base)return;var b=(document.getElementById('testBackend')||{value:'ollama'}).value;var sb=document.getElementById('strataStart');if(sb)sb.disabled=true;setStatus(backendLabel(b)+' starten... (kan even duren)');fetch(base+'/backend/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({backend:b})}).then(function(r){return r.json().then(function(d){return {ok:r.ok,d:d};});}).then(function(res){if(!res.ok){throw new Error(res.d.error||'onbekende fout');}setStatus(res.d.message||(backendLabel(b)+' is gestart.'));refreshStrata();updateBackendColors();}).catch(function(e){var msg=String(e.message||e);if(msg.slice(-1)==='.'){msg=msg.slice(0,-1);}setStatus('Mislukt: '+msg+'.','error');refreshStrata();});}function strataStop(){var base=strataBase();if(!base)return;var b=(document.getElementById('testBackend')||{value:'ollama'}).value;setStatus(backendLabel(b)+' stoppen...');fetch(base+'/backend/stop',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({backend:b})}).then(function(r){return r.json().then(function(d){return {ok:r.ok,d:d};});}).then(function(res){if(!res.ok){throw new Error(res.d.error||'onbekende fout');}setStatus(res.d.message||(backendLabel(b)+' is gestopt.'));refreshStrata();updateBackendColors();}).catch(function(e){var msg=String(e.message||e);if(msg.slice(-1)==='.'){msg=msg.slice(0,-1);}setStatus('Mislukt: '+msg+'.','error');});}function initServerUrl(){var el=document.getElementById('serverUrl');if(el&&location.protocol.indexOf('http')===0){el.value=location.origin;}}function pollRun(base,m,n){fetch(base+'/active').then(function(r){return r.json();}).then(function(list){var me=(list||[]).filter(function(x){return x.model===m;})[0];if(me){setStatus('Bezig: '+m+' ('+(me.done||0)+'/'+(me.total||0)+' tests'+(me.test_id?', nu '+me.test_id:'')+')');setTimeout(function(){pollRun(base,m,n+1);},4000);}else if(n===0){setTimeout(function(){pollRun(base,m,n+1);},3000);}else{setStatus('Gestart: '+m+'. Ververs de pagina om het resultaat te zien.');}}).catch(function(e){setStatus('Status ophalen mislukt: '+e.message,'error');});}function testModelViaApi(){var m=document.getElementById('testModel').value.trim();if(!m){alert('Vul een modelnaam in.');return;}var base=document.getElementById('serverUrl').value.trim().replace(/\\/$/,'');setStatus('Bezig met starten...');fetch(base+'/run',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:m,backend:document.getElementById('testBackend').value,device:document.getElementById('testDevice').value})}).then(function(r){return r.text().then(function(t){return {ok:r.ok,status:r.status,text:t};});}).then(function(res){var d={};try{d=JSON.parse(res.text);}catch(e){}if(!res.ok){throw new Error('server antwoordde '+res.status+': '+(d.error||res.text||'?'));}setStatus((d.status==='queued'?'In wachtrij voor '+(d.device||'?')+'. ':'Gestart: ')+m+'. Test loopt...', d.status==='queued'?'warn':'');pollRun(base,m,0);}).catch(function(e){setStatus('Mislukt: '+String(e.message||e).replace(/\.$/,'')+'. Gebruik het commando hieronder of kijk in het serverlog.','error');});}function testModelWithName(m){document.getElementById('testModel').value=m;testModel();}function deleteModelViaApi(m){if(!confirm('Model '+m+' verwijderen van deze server?'))return;var base=document.getElementById('serverUrl').value.trim().replace(/\\/$/,'');setStatus('Bezig met verwijderen...');fetch(base+'/delete-model',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:m})}).then(function(r){return r.json();}).then(function(d){var ok=(d.status==='deleted'||d.status==='klaar');setStatus((d.status||'klaar')+': '+ (d.model||m) + (d.output?' - '+d.output:''), ok?'':'error');}).catch(function(e){setStatus('API mislukt: '+e,'error');});}function applyFilters(){var v=document.getElementById('deviceFilter').value;var showHidden=document.getElementById('showHidden').checked;document.querySelectorAll('tr[data-device], .card[data-device]').forEach(function(el){var okDevice=(v==='all'||el.dataset.device===v);var okHidden=showHidden||el.dataset.hidden!=='1';el.style.display=(okDevice&&okHidden)?'':'none';});}function filterDevice(){applyFilters();}function applyHidden(){applyFilters();}document.addEventListener('click',function(){var l=document.getElementById('testBackendList');if(l)l.style.display='none';});initServerUrl();applyFilters();toggleStrataControls();updateBackendColors();</script>")
     parts.append("""<script>
 (function(){
   function cellText(row, idx){
@@ -1654,6 +1822,10 @@ def cmd_run(args):
     else:
         base = normalize_url(getattr(args, "base_url", None),
                              default_port=BACKEND_DEFAULT_PORT[backend])
+    if backend in MANAGED_BACKENDS and is_local_endpoint(base) and not is_backend_available(base, backend):
+        print("%s is niet bereikbaar, proberen te starten..." % BACKEND_LABELS.get(backend, backend), flush=True)
+        ok, msg = start_backend(backend)
+        print(msg, flush=True)
     try:
         tests = load_tests(args.tests)
     except FileNotFoundError:
@@ -1670,6 +1842,15 @@ def cmd_run(args):
         models = installed
     else:
         models = args.models or []
+    if backend != "ollama" and installed:
+        resolved = []
+        for name in models:
+            if name in installed:
+                resolved.append(name)
+            else:
+                matches = [x for x in installed if x.startswith(name)]
+                resolved.append(matches[0] if len(matches) == 1 else name)
+        models = resolved
     if not models:
         raise SystemExit("Geef een of meer modellen op met --models, of gebruik --all.")
     if not models:
@@ -2043,6 +2224,210 @@ def cmd_migrate(args):
         print("JSON-bestanden verwijderd.")
 
 
+STRATA_INSTALL_DIR = os.path.expanduser("~/.local/share/strata/install")
+STRATA_CONFIG_FILE = os.path.join(STRATA_INSTALL_DIR, "strata-inkling-2-mini-sq-15.json")
+STRATA_LOG_FILE = os.path.join(STRATA_INSTALL_DIR, "strata-serve.out")
+OLLAMA_LAUNCH_AGENT = "be.dictus.ollama-serve"
+OLLAMA_PLIST = os.path.expanduser("~/Library/LaunchAgents/be.dictus.ollama-serve.plist")
+MANAGED_BACKENDS = ("ollama", "strata")
+
+
+def _strata_cli():
+    for candidate in (os.path.expanduser("~/.local/bin/strata"), shutil.which("strata")):
+        if candidate and os.path.exists(candidate):
+            return candidate
+    return None
+
+
+def _strata_pids():
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return []
+    pids = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) < 2:
+            continue
+        pid_text, cmd = parts
+        if (("-m serve.server" in cmd and "--engine strata" in cmd)
+                or ("serve/server.py" in cmd and "--engine strata" in cmd)
+                or ("strata_control.runtime" in cmd and "launch-" in cmd)
+                or ("/strata-inkling --serve" in cmd)):
+            try:
+                pids.append(int(pid_text))
+            except ValueError:
+                pass
+    return pids
+
+
+def _ollama_pids():
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return []
+    pids = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) < 2:
+            continue
+        pid_text, cmd = parts
+        if "ollama serve" in cmd or "/Contents/MacOS/Ollama" in cmd:
+            try:
+                pids.append(int(pid_text))
+            except ValueError:
+                pass
+    return pids
+
+
+def _stop_ollama():
+    try:
+        subprocess.run(["osascript", "-e", 'tell application "Ollama" to quit'], capture_output=True, timeout=10)
+    except Exception:
+        pass
+    uid = os.getuid()
+    try:
+        subprocess.run(["launchctl", "bootout", "gui/%d/%s" % (uid, OLLAMA_LAUNCH_AGENT)],
+                       capture_output=True, timeout=15)
+    except Exception:
+        pass
+    for pid in _ollama_pids():
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+    deadline = time.time() + 10
+    while time.time() < deadline and _ollama_pids():
+        time.sleep(0.5)
+    for pid in _ollama_pids():
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+    deadline = time.time() + 10
+    while time.time() < deadline and is_backend_available(BACKEND_DEFAULT_URL["ollama"], "ollama"):
+        time.sleep(0.5)
+
+
+def _start_ollama(wait_s=90):
+    uid = os.getuid()
+    domain = "gui/%d" % uid
+    label = "%s/%s" % (domain, OLLAMA_LAUNCH_AGENT)
+    try:
+        loaded = subprocess.run(["launchctl", "print", label], capture_output=True).returncode == 0
+        if loaded:
+            subprocess.run(["launchctl", "kickstart", "-k", label], capture_output=True, timeout=15)
+        elif os.path.exists(OLLAMA_PLIST):
+            subprocess.run(["launchctl", "bootstrap", domain, OLLAMA_PLIST], capture_output=True, timeout=15)
+        else:
+            subprocess.run(["open", "-a", "Ollama"], capture_output=True, timeout=15)
+    except Exception as exc:
+        return False, "Ollama starten mislukt: %s" % exc
+    deadline = time.time() + wait_s
+    while time.time() < deadline:
+        if is_backend_available(BACKEND_DEFAULT_URL["ollama"], "ollama"):
+            return True, "Ollama is gestart."
+        time.sleep(1)
+    return False, "Ollama is niet bereikbaar na starten."
+
+
+def backend_status(backend):
+    backend = (backend or "").lower()
+    base = BACKEND_DEFAULT_URL.get(backend, "")
+    running = bool(base) and is_backend_available(base, backend)
+    return {"backend": backend, "running": running, "available": running,
+            "managed": backend in MANAGED_BACKENDS}
+
+
+def stop_backend(backend):
+    backend = (backend or "").lower()
+    if backend not in MANAGED_BACKENDS:
+        return False, "Stoppen wordt niet beheerd voor %s." % backend
+    if backend == "ollama":
+        base = BACKEND_DEFAULT_URL.get(backend, "")
+        if not _ollama_pids() and not is_backend_available(base, backend):
+            return True, "Ollama draait niet."
+        _stop_ollama()
+        return True, "Ollama is gestopt."
+    base = BACKEND_DEFAULT_URL.get(backend, "")
+    if not _strata_pids() and not is_backend_available(base, backend):
+        return True, "STRATA draait niet."
+    cli = _strata_cli()
+    if cli:
+        try:
+            subprocess.run([cli, "launch", "--stop"], capture_output=True, text=True, timeout=30)
+        except Exception:
+            pass
+    deadline = time.time() + 10
+    while time.time() < deadline and _strata_pids():
+        for pid in _strata_pids():
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except Exception:
+                pass
+        time.sleep(0.5)
+    for pid in _strata_pids():
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+    deadline = time.time() + 10
+    while time.time() < deadline and is_backend_available(base, backend):
+        time.sleep(0.5)
+    return True, "STRATA is gestopt."
+
+
+def start_backend(backend, wait_s=240, restart=False):
+    backend = (backend or "").lower()
+    if backend not in MANAGED_BACKENDS:
+        return False, "Automatisch starten is niet ingesteld voor %s." % backend
+    base = BACKEND_DEFAULT_URL.get(backend, "")
+    if is_backend_available(base, backend):
+        if not restart:
+            return True, "%s draait al." % BACKEND_LABELS.get(backend, backend)
+        stop_backend(backend)
+    if backend == "ollama":
+        return _start_ollama(min(wait_s, 90))
+    cli = _strata_cli()
+    if not cli:
+        return False, "Het strata-commando is niet gevonden."
+    cmd = [cli, "launch", "--family", "inkling-2-mini", "--model", "sq-15", "--no-tui", "--yes"]
+    env = dict(os.environ)
+    env["PATH"] = os.path.expanduser("~/.local/bin") + os.pathsep + os.environ.get("PATH", "")
+    for attempt in range(2):
+        if is_backend_available(base, backend):
+            return True, "STRATA is gestart."
+        try:
+            log = open(STRATA_LOG_FILE, "ab")
+            proc = subprocess.Popen(cmd, cwd=os.path.expanduser("~"), stdout=log, stderr=log,
+                                    stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+        except Exception as exc:
+            return False, "STRATA starten mislukt: %s" % exc
+        deadline = time.time() + wait_s
+        while time.time() < deadline:
+            if is_backend_available(base, backend):
+                return True, "STRATA is gestart."
+            if proc.poll() is not None:
+                break
+            time.sleep(1)
+        if proc.poll() is not None and proc.returncode == 0:
+            for _ in range(5):
+                if is_backend_available(base, backend):
+                    return True, "STRATA is gestart."
+                time.sleep(1)
+        stop_backend(backend)
+        time.sleep(2)
+    if is_backend_available(base, backend):
+        return True, "STRATA is gestart."
+    return False, "STRATA is niet bereikbaar na starten. Controleer %s." % STRATA_LOG_FILE
+
+
 def _run_model_background(model, backend="ollama"):
     cmd = [sys.executable, str(Path(__file__).resolve()), "--backend", backend, "run", "--models", model, "--no-report"]
     env = os.environ.copy()
@@ -2084,6 +2469,8 @@ class CentralHandler(BaseHTTPRequestHandler):
             self._send(200, load_active_runs())
         elif self.path == "/devices":
             self._send(200, load_device_infos())
+        elif self.path.startswith("/backend-status"):
+            self._send(200, {b: backend_status(b) for b in BACKENDS})
         elif self.path == "/" or self.path.startswith("/report"):
             try:
                 report_path = Path(DEFAULT_RESULTS_DIR) / "report.html"
@@ -2170,23 +2557,30 @@ class CentralHandler(BaseHTTPRequestHandler):
             except json.JSONDecodeError:
                 self._send(400, {"error": "invalid json"})
                 return
-            device = _device_key(str(data.get("device") or ""))
+            raw_device = str(data.get("device") or "")
+            worker = str(data.get("worker") or "")
+            device = _device_key(raw_device)
             try:
                 conn = get_db()
+                now = time.time()
+                conn.execute(
+                    """INSERT INTO workers (device, last_seen, worker) VALUES (?, ?, ?)
+                    ON CONFLICT(device) DO UPDATE SET last_seen=excluded.last_seen, worker=excluded.worker""",
+                    (raw_device, now, worker),
+                )
                 rows = conn.execute("SELECT * FROM jobs WHERE status = 'pending' ORDER BY id").fetchall()
                 job = None
                 for row in rows:
                     if _device_key(row["device"]) == device:
-                        now = time.time()
                         cur = conn.execute(
                             "UPDATE jobs SET status='running', claimed=?, worker=? WHERE id=? AND status='pending'",
-                            (now, str(data.get("worker") or ""), row["id"]),
+                            (now, worker, row["id"]),
                         )
-                        conn.commit()
                         if cur.rowcount:
                             job = {"id": row["id"], "device": row["device"], "model": row["model"],
                                    "backend": row["backend"] or "ollama"}
                         break
+                conn.commit()
                 conn.close()
             except Exception as exc:
                 self._send(500, {"error": str(exc)})
@@ -2214,6 +2608,27 @@ class CentralHandler(BaseHTTPRequestHandler):
                 return
             self._send(200, {"status": "ok"})
             return
+        if self.path in ("/backend/start", "/backend/stop"):
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            raw = self.rfile.read(length) if length else b"{}"
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except json.JSONDecodeError:
+                self._send(400, {"error": "invalid json"})
+                return
+            backend = str(data.get("backend") or "strata").strip().lower()
+            if backend not in MANAGED_BACKENDS:
+                self._send(400, {"error": "deze backend kan niet worden gestart of gestopt: %s" % backend})
+                return
+            if self.path == "/backend/start":
+                ok, msg = start_backend(backend, restart=True)
+            else:
+                ok, msg = stop_backend(backend)
+            if not ok:
+                self._send(400, {"error": msg, "message": msg})
+                return
+            self._send(200, {"status": "ok", "message": msg, "backend": backend})
+            return
         if self.path == "/run":
             length = int(self.headers.get("Content-Length", "0") or 0)
             raw = self.rfile.read(length) if length else b"{}"
@@ -2233,6 +2648,16 @@ class CentralHandler(BaseHTTPRequestHandler):
             device = str(data.get("device") or "").strip()
             local = device in ("", "__local__") or _device_key(device) == _device_key(socket.gethostname())
             if local:
+                if not is_backend_available(BACKEND_DEFAULT_URL.get(backend, ""), backend):
+                    if backend in MANAGED_BACKENDS:
+                        ok, msg = start_backend(backend)
+                        if not ok:
+                            self._send(400, {"error": msg})
+                            return
+                    else:
+                        self._send(400, {"error": "Backend %s is niet bereikbaar op %s. Start die eerst." % (
+                            BACKEND_LABELS.get(backend, backend), BACKEND_DEFAULT_URL.get(backend))})
+                        return
                 threading.Thread(target=_run_model_background, args=(model,), kwargs={"backend": backend}, daemon=True).start()
                 self._send(202, {"status": "started", "model": model, "backend": backend, "device": _device_key(socket.gethostname())})
                 return
